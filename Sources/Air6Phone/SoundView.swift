@@ -1,0 +1,165 @@
+import SwiftUI
+import Air6Kit
+import AVFoundation
+
+struct DevicePicker:View {
+    @ObservedObject var voice:Voice
+    let input:Bool
+    var compact=false
+    var list:[Route] {input ? voice.routes.inputs:voice.routes.outputs}
+    var current:String {input ? voice.input:voice.output}
+    var chosen:Route? {input ? voice.chosenInput:voice.chosenOutput}
+    var title:String {input ? "麦克风":"扬声器"}
+    var selection:Binding<String> {
+        Binding(get:{current},set:{ id in if input {voice.choose(input:id)}else{voice.choose(output:id)} })
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:9){
+            HStack(spacing:8){
+                Image(systemName:input ? "mic.fill":"speaker.wave.2.fill")
+                    .foregroundStyle(input ? Color.ocean:Color.blue).frame(width:20)
+                Text(title).fontWeight(.medium)
+                Spacer(minLength:4)
+                Picker(title,selection:selection){
+                    Text("系统默认").tag("")
+                    if !current.isEmpty && !list.contains(where:{$0.id==current}) {Text("设备已离线").tag(current)}
+                    Divider()
+                    ForEach(list){r in Text(r.name).tag(r.id)}
+                }.labelsHidden().frame(maxWidth:compact ? 180:238)
+            }
+            if let chosen {
+                Text(chosen.detail).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+            } else { Text("设备未连接，请重新选择").font(.caption).foregroundStyle(.orange) }
+            Meter(level:input ? voice.levelIn:voice.levelOut,tint:input ? .ocean:.blue)
+        }
+    }
+}
+
+struct AudioOptions:View {
+    @ObservedObject var v:Voice
+    var compact=false
+    var body:some View {
+        VStack(alignment:.leading,spacing:14){
+            DevicePicker(voice:v,input:true,compact:compact)
+            Divider()
+            DevicePicker(voice:v,input:false,compact:compact)
+            HStack{
+                Image(systemName:"speaker.fill").foregroundStyle(.secondary)
+                Slider(value:$v.loudness,in:0...1).accessibilityLabel("本机播放音量")
+                Image(systemName:"speaker.wave.3.fill").foregroundStyle(.secondary)
+            }
+            Divider()
+            Toggle("Apple 语音处理",isOn:Binding(get:{v.useVoiceProcessing},set:{v.choose(process:$0)}))
+                .toggleStyle(.switch).controlSize(.small).disabled(!v.input.isEmpty || !v.output.isEmpty)
+                .frame(maxWidth:.infinity,alignment:.leading)
+            if !v.input.isEmpty || !v.output.isEmpty {
+                InfoLabel(label:"当前使用独立路由，建议戴耳机。将两项设为系统默认可启用回声消除。",icon:"headphones")
+            } else if v.live && !v.simulation {
+                InfoLabel(label:v.processing ? "正在使用系统回声消除。" : "当前未启用回声消除。",icon:"waveform")
+            } else if !compact {
+                InfoLabel(label:"通话中优先启用系统回声消除。设备选择只影响 Air6 电话。",icon:"waveform")
+            }
+        }
+        .onAppear {v.refresh()}
+    }
+}
+
+struct StreamReadout:View {
+    @ObservedObject var v:Voice
+    var body:some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack{
+                Label("上行已确认",systemImage:"arrow.up.circle").foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format:"%.1f 秒",Double(v.sent)/PCM.rate)).monospacedDigit()
+            }
+            HStack{
+                Label("下行已收到",systemImage:"arrow.down.circle").foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format:"%.1f 秒",Double(v.received)/PCM.rate)).monospacedDigit()
+            }
+            if v.lost>0 {Text("播放队列跳过 \(v.lost) 帧").foregroundStyle(.orange)}
+        }.font(.system(size:12))
+    }
+}
+
+struct SoundView:View {
+    @ObservedObject var phone:Phone
+    @ObservedObject var voice:Voice
+    var body:some View {
+        ScrollView{
+            VStack(alignment:.leading,spacing:16) {
+                HStack{
+                    DetailHeadline(text:"声音与设备")
+                    Button{voice.refresh()}label:{Image(systemName:"arrow.clockwise")}.buttonStyle(.plain).help("刷新音频设备")
+                }
+                VStack(alignment:.leading,spacing:16){
+                    AudioOptions(v:voice)
+                    HStack{
+                        Button(voice.testing ? "停止拾音":"测试麦克风",systemImage:voice.testing ? "stop.fill":"mic.fill") {
+                            Task{await voice.testMicrophone()}
+                        }.disabled(voice.testOutput || phone.demo)
+                        Button(voice.testOutput ? "停止播放":"测试扬声器",systemImage:voice.testOutput ? "stop.fill":"speaker.wave.2.fill") {
+                            voice.testSpeaker()
+                        }.disabled(voice.testing || phone.demo)
+                    }.controlSize(.large)
+                    if phone.demo {
+                        InfoLabel(label:"模拟模式不访问麦克风或扬声器。退出模拟后即可在这里测试。")
+                    } else if voice.testing {
+                        InfoLabel(label:"请说几句话，6 秒后自动停止。仅在本机测量电平。",icon:"mic.fill",tone:.ocean)
+                    } else if !voice.error.isEmpty {
+                        InfoLabel(label:voice.error,icon:"exclamationmark.triangle.fill",tone:.orange)
+                    } else if !voice.report.isEmpty {
+                        InfoLabel(label:voice.report,icon:"checkmark.circle.fill",tone:.ocean)
+                    } else {
+                        InfoLabel(label:"测试在本机进行，声音不上传、不保存。")
+                    }
+                    if voice.permission == .denied {
+                        Button("打开麦克风隐私设置"){if let url=URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"){NSWorkspace.shared.open(url)}}
+                    }
+                }.settingsPanel()
+                VStack(alignment:.leading,spacing:10){
+                    Toggle("来电时播放系统提示音",isOn:$phone.ringSound)
+                    Toggle("浮动来电提醒隐藏号码",isOn:$phone.hideNumber)
+                    Text("关闭窗口后，保持 App 运行即可在菜单栏接听来电。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }.toggleStyle(.switch).controlSize(.small).frame(maxWidth:.infinity,alignment:.leading).settingsPanel()
+                HStack{
+                    Text(Signal.accelerated ? "Metal 波形":"原生二维波形")
+                    Spacer()
+                    Text("16 kHz · 16 bit · 单声道")
+                }.font(.caption).foregroundStyle(.secondary)
+            }.padding(.horizontal,34).padding(.vertical,22).frame(maxWidth:630)
+            .frame(maxWidth:.infinity)
+        }.onDisappear{voice.cancelTest()}
+    }
+}
+
+struct AudioPopup:View {
+    @ObservedObject var phone:Phone
+    @ObservedObject var voice:Voice
+    var body:some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("通话音频").font(.title3.bold())
+            AudioOptions(v:voice,compact:true)
+            if !phone.demo { StreamReadout(v:voice) }
+            if phone.demo { InfoLabel(label:"正在模拟，未接入实际声音。") }
+            HStack {
+                Text("Air6 通话音量")
+                Spacer()
+                Text("\(phone.state.volume) / 7").monospacedDigit().foregroundStyle(.secondary)
+                Stepper("调整设备音量",value:Binding(get:{phone.state.volume},set:{phone.request(.volume($0))}),in:1...7)
+                    .labelsHidden().disabled(!phone.canAct || phone.state.incoming || phone.state.active==nil)
+            }
+            if !phone.demo && phone.state.active != nil && !phone.state.incoming {
+                HStack{
+                    Button("重连语音"){Task{await phone.takeAudio()}}
+                    if !phone.state.speechOn {Button("开启 PCM"){phone.request(.enableSpeech)}}
+                    if phone.state.ulMuted {Button("恢复送话"){phone.request(.unmuteUp)}}
+                    if phone.state.dlMuted {Button("恢复听筒"){phone.request(.unmuteDown)}}
+                }.disabled(!phone.canAct)
+            }
+            if !voice.error.isEmpty {InfoLabel(label:voice.error,icon:"exclamationmark.triangle.fill",tone:.orange)}
+        }.padding(20).frame(width:342)
+    }
+}

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.koala.air6phone</string>
+<key>CFBundleName</key><string>Air6 电话</string>
+<key>CFBundleDisplayName</key><string>Air6 电话</string>
+<key>CFBundleExecutable</key><string>Air6Phone</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>在接听、拨打电话或测试麦克风时采集声音。通话声音仅发送到你配对的 Air6。</string>
+<key>NSLocalNetworkUsageDescription</key><string>通过本地网络连接已配对的 Air6，获取来电状态、控制电话和收发通话声音。</string>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+</dict></plist>

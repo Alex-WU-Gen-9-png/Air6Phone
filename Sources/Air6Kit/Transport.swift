@@ -1,0 +1,254 @@
+import Foundation
+import CryptoKit
+import Security
+
+/// A device is paired at build time, using only the public certificate fingerprint.
+public struct Device: Codable, Equatable, Sendable {
+    public let address: String
+    public let certificateSHA256: String
+    public init(address: String, certificateSHA256: String) throws {
+        let pieces=address.split(separator:".",omittingEmptySubsequences:false)
+        let parts=pieces.compactMap { UInt8($0) }
+        guard parts.count==4, pieces.count==4, parts.map({String($0)}).joined(separator:".")==address,
+              parts[0]==10 || (parts[0]==192 && parts[1]==168) || (parts[0]==172 && (16...31).contains(parts[1])),
+              certificateSHA256.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil else {throw PhoneProblem.profile}
+        self.address=address; self.certificateSHA256=certificateSHA256
+    }
+    public static func load(_ url: URL) throws -> Device {
+        let d=try PropertyListDecoder().decode(Self.self,from:Data(contentsOf:url))
+        return try Device(address:d.address,certificateSHA256:d.certificateSHA256)
+    }
+    public func matches(_ der:Data) -> Bool {
+        SHA256.hash(data:der).map{String(format:"%02x",$0)}.joined() == certificateSHA256
+    }
+}
+
+public enum VoiceDirection: String { case dl, ul, stop }
+public struct APIRequests {
+    let device: Device
+    public init(_ device:Device) { self.device=device }
+    private func build(_ path:String, token:String?=nil, body:Data?=nil, type:String="application/json",timeout:Double=7) throws -> URLRequest {
+        guard let url=URL(string:"https://\(device.address)/cgi-bin/"+path) else {throw PhoneProblem.profile}
+        var r=URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:timeout)
+        r.httpShouldHandleCookies=false
+        r.httpMethod = body == nil ? "GET":"POST"
+        r.setValue("no-store",forHTTPHeaderField:"Cache-Control")
+        r.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+        if let token {
+            guard Self.valid(token) else { throw PhoneProblem.missingToken }
+            r.setValue(token,forHTTPHeaderField:"X-Air6-Session")
+            // Stock uHTTPd forwards cookies to CGI even when a custom header is not exported.
+            r.setValue("air6_sid="+token,forHTTPHeaderField:"Cookie")
+        }
+        if let body {
+            r.httpBody=body
+            r.setValue(type, forHTTPHeaderField:"Content-Type")
+        }
+        return r
+    }
+    public static func valid(_ token:String) -> Bool {
+        token.utf8.count == 64 && token.utf8.allSatisfy{ (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0) }
+    }
+    public func status(token:String?) throws -> URLRequest {
+        try build("air6-api?action=telephony_status",token:token,timeout:4)
+    }
+    public func sessionCheck(token:String) throws -> URLRequest {
+        try build("air6-api?action=auth_status",token:token,timeout:5)
+    }
+    public func login(_ password:String) throws -> URLRequest {
+        try build("air6-api",body:JSONSerialization.data(withJSONObject:["action":"auth_login","password":password]))
+    }
+    public func action(_ command:PhoneCommand, token:String) throws -> URLRequest {
+        var fields:[String:Any]=try command.payload()
+        if case .volume(let n)=command {fields["volume"]=n}
+        return try build("air6-api",token:token,body:JSONSerialization.data(withJSONObject:fields),timeout:12)
+    }
+    public func logout(token:String) throws -> URLRequest {
+        try build("air6-api",token:token,body:JSONSerialization.data(withJSONObject:["action":"auth_logout"]),timeout:3)
+    }
+    public func audio(_ dir:VoiceDirection,token:String,pcm:Data?=nil) throws -> URLRequest {
+        // This version recognizes &dir=ul and &dir=stop. Keep the SID out of the URL.
+        let path="air6-voice-stream?_t=\(UInt64(Date().timeIntervalSince1970*1000))&dir=\(dir.rawValue)"
+        switch dir {
+        case .dl: return try build(path,token:token,timeout:6)
+        case .ul:
+            guard let pcm,pcm.count>0,pcm.count%2==0,pcm.count<=6400 else { throw PhoneProblem.media }
+            return try build(path,token:token,body:pcm,type:"application/octet-stream",timeout:2)
+        case .stop: return try build(path,token:token,body:Data(),type:"application/octet-stream",timeout:3)
+        }
+    }
+}
+
+public enum Reply {
+    public static func check(_ code:Int, login:Bool=false) throws {
+        switch code {
+        case 200..<300:return
+        case 401:throw login ? PhoneProblem.credentials : PhoneProblem.authentication
+        case 403:throw login ? PhoneProblem.credentials : PhoneProblem.forbidden
+        default:throw PhoneProblem.request(code)
+        }
+    }
+    public static func json(_ data:Data,code:Int,login:Bool=false) throws -> [String:Any] {
+        if login && code==401, data.count<8192,let body=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+           let reason=body["error"] as? String, reason.contains("秒"),let n=reason.range(of:"[0-9]+",options:.regularExpression),let delay=Int(reason[n]) {
+            throw PhoneProblem.cooling(delay)
+        }
+        try check(code,login:login)
+        guard data.count < 2_000_000,let v=try? JSONSerialization.jsonObject(with:data) as? [String:Any] else {
+            throw PhoneProblem.malformed
+        }
+        if v["authRequired"] as? Bool == true { throw login ? PhoneProblem.credentials : PhoneProblem.authentication }
+        if v["ok"] as? Bool == false { throw login ? PhoneProblem.credentials : PhoneProblem.rejected }
+        return v
+    }
+    public static func status(_ dict:[String:Any]) throws -> CallState {
+        guard let tele=dict["telephony"] as? [String:Any] else {throw PhoneProblem.malformed}
+        return try CallState.decode(tele)
+    }
+}
+
+private class TrustDelegate: NSObject,URLSessionTaskDelegate,@unchecked Sendable {
+    let device:Device
+    private let lock=NSLock()
+    private var invalid=false
+    var failed:Bool {lock.withLock{invalid}}
+    init(_ device:Device) {self.device=device}
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let s=challenge.protectionSpace
+        guard s.authenticationMethod==NSURLAuthenticationMethodServerTrust, s.host==device.address, s.port==443,
+              let trust=s.serverTrust,let chain=SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let leaf=chain.first,device.matches(SecCertificateCopyData(leaf) as Data),
+              SecTrustSetPolicies(trust,SecPolicyCreateBasicX509())==errSecSuccess,
+              SecTrustSetAnchorCertificates(trust,[leaf] as CFArray)==errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust,true)==errSecSuccess,
+              SecTrustSetNetworkFetchAllowed(trust,false)==errSecSuccess,SecTrustEvaluateWithError(trust,nil) else {
+            lock.withLock{invalid=true}
+            completionHandler(.cancelAuthenticationChallenge,nil);return
+        }
+        completionHandler(.useCredential,URLCredential(trust:trust))
+    }
+    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
+                    newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void) { completionHandler(nil) }
+    func mapped(_ error:Error) -> Error {
+        if failed {return PhoneProblem.certificate}
+        if let p=error as? PhoneProblem {return p}
+        if error is CancellationError || (error as? URLError)?.code == .cancelled {return CancellationError()}
+        switch (error as? URLError)?.code {
+        case .notConnectedToInternet,.dataNotAllowed,.cannotFindHost:return PhoneProblem.networkPermission
+        case .timedOut:return PhoneProblem.timeout
+        case .serverCertificateUntrusted,.serverCertificateHasBadDate,.serverCertificateHasUnknownRoot,
+             .serverCertificateNotYetValid,.secureConnectionFailed:return PhoneProblem.certificate
+        default:return PhoneProblem.network
+        }
+    }
+    static func configuration() -> URLSessionConfiguration {
+        let c=URLSessionConfiguration.ephemeral
+        c.urlCredentialStorage=nil; c.httpCookieStorage=nil;c.httpShouldSetCookies=false;c.urlCache=nil
+        c.connectionProxyDictionary = ["HTTPEnable":0,"HTTPSEnable":0,"SOCKSEnable":0,"ProxyAutoConfigEnable":0,"ProxyAutoDiscoveryEnable":0]
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.waitsForConnectivity=false;c.httpMaximumConnectionsPerHost=5;c.timeoutIntervalForResource=24*3600
+        return c
+    }
+}
+
+private final class DownloadDelegate:TrustDelegate,URLSessionDataDelegate,@unchecked Sendable {
+    typealias Output=AsyncThrowingStream<Data,Error>.Continuation
+    let output:Output
+    init(device:Device, output:Output) {self.output=output;super.init(device)}
+    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,
+                    completionHandler:@escaping(URLSession.ResponseDisposition)->Void) {
+        do {
+            guard let r=response as? HTTPURLResponse else { throw PhoneProblem.media }
+            try Reply.check(r.statusCode)
+            guard r.statusCode==200,["application/octet-stream","audio/pcm","audio/raw"].contains(r.mimeType ?? "") else {throw PhoneProblem.media}
+            completionHandler(.allow)
+        } catch {output.finish(throwing:error);completionHandler(.cancel)}
+    }
+    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data) {
+        if !data.isEmpty {
+            if case .dropped = output.yield(data) { output.finish(throwing:PhoneProblem.media);dataTask.cancel() }
+        }
+    }
+    func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?) {
+        if let error {output.finish(throwing:mapped(error))} else { output.finish() }
+        session.finishTasksAndInvalidate()
+    }
+}
+
+public final class AirConnection: @unchecked Sendable {
+    private let pin: TrustDelegate
+    private let req: APIRequests
+    private let session: URLSession
+    public let device:Device
+    public init(_ device:Device) {
+        self.device=device;req=APIRequests(device)
+        pin=TrustDelegate(device)
+        session=URLSession(configuration:TrustDelegate.configuration(),delegate:pin,delegateQueue:nil)
+    }
+    deinit {session.invalidateAndCancel()}
+    private func fetch(_ request:URLRequest) async throws -> (Data,Int) {
+        do {
+            try Task.checkCancellation()
+            let (data,response)=try await session.data(for:request)
+            guard let http=response as? HTTPURLResponse else {throw PhoneProblem.malformed}
+            return (data,http.statusCode)
+        } catch {throw pin.mapped(error)}
+    }
+    public func probe() async throws -> Int {
+        let (_,code)=try await fetch(req.status(token:nil))
+        guard code==401 || code==200 else { throw PhoneProblem.request(code) }
+        return code
+    }
+    public func signIn(_ password:String) async throws -> String {
+        let (data,code)=try await fetch(req.login(password))
+        let body=try Reply.json(data,code:code,login:true)
+        guard body["ok"] as? Bool == true,let token=body["sessionToken"] as? String,APIRequests.valid(token) else { throw PhoneProblem.missingToken }
+        return token
+    }
+    public func recognized(_ token:String) async throws -> Bool {
+        let (data,code)=try await fetch(req.sessionCheck(token:token))
+        let obj=try Reply.json(data,code:code)
+        guard let result=obj["authenticated"] as? Bool else{throw PhoneProblem.malformed}
+        return result
+    }
+    public func confirm(_ token:String) async throws -> Bool {
+        if try await recognized(token) {return true}
+        try await Task.sleep(for:.milliseconds(440))
+        return try await recognized(token)
+    }
+    public func signOut(_ token:String) async {
+        _ = try? await fetch(req.logout(token:token))
+    }
+    public func status(_ token:String) async throws -> CallState {
+        let (data,code)=try await fetch(req.status(token:token))
+        return try Reply.status(Reply.json(data,code:code))
+    }
+    public func send(_ command:PhoneCommand,token:String) async throws -> CallState? {
+        let (data,code)=try await fetch(req.action(command,token:token))
+        let obj=try Reply.json(data,code:code)
+        guard obj["ok"] as? Bool==true else { throw PhoneProblem.rejected }
+        return try? Reply.status(obj)
+    }
+    public func sendPCM(_ data:Data,token:String) async throws {
+        let (_,code)=try await fetch(req.audio(.ul,token:token,pcm:data))
+        try Reply.check(code)
+        guard code==204 else {throw PhoneProblem.media}
+    }
+    public func stopAudio(_ token:String) async {
+        _ = try? await fetch(req.audio(.stop,token:token))
+    }
+    public func receivePCM(_ token:String) throws -> AsyncThrowingStream<Data,Error> {
+        let request=try req.audio(.dl,token:token)
+        return AsyncThrowingStream(bufferingPolicy:.bufferingOldest(20)) { output in
+            let delegate=DownloadDelegate(device:device,output:output)
+            let transport=URLSession(configuration:TrustDelegate.configuration(),delegate:delegate,delegateQueue:nil)
+            let task=transport.dataTask(with:request)
+            output.onTermination={ @Sendable _ in
+                task.cancel()
+                transport.invalidateAndCancel()
+            }
+            task.resume()
+        }
+    }
+}

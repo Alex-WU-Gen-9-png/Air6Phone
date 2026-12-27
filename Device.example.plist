@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>address</key>
+    <string>REPLACE_WITH_LAN_IPV4</string>
+    <key>certificateSHA256</key>
+    <string>REPLACE_WITH_VERIFIED_LEAF_SHA256</string>
+</dict>
+</plist>

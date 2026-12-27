@@ -16,13 +16,14 @@ public final class LiveAudioRing: @unchecked Sendable {
     public struct Snapshot:Sendable {
         public let samples:Int,trimmed:Int,underruns:Int,rendered:Int,zeroFill:Int,queued:Int,prime:Int
         public let rate:Int
+        public let renderedSignal:Int
         public var queueMS:Int {queued*1000/rate}
         public var targetMS:Int {prime*1000/rate}
     }
     public var stats:Snapshot {
         let v=a6_counters(ring)
         return .init(samples:Int(v.produced),trimmed:Int(v.dropped),underruns:Int(v.starvation),
-                     rendered:Int(v.rendered),zeroFill:Int(v.silent),queued:Int(v.queued),prime:Int(v.prime),rate:rate)
+                     rendered:Int(v.rendered),zeroFill:Int(v.silent),queued:Int(v.queued),prime:Int(v.prime),rate:rate,renderedSignal:Int(v.renderedSignal))
     }
     public func flush(){a6_flush(ring)}
     public func enable(_ flag:Bool){a6_enable(ring,flag)}
@@ -63,8 +64,9 @@ public final class LiveAudioRing: @unchecked Sendable {
 /// Carries one unmatched byte across arbitrary TCP boundaries. No unbounded chunk queue.
 public struct DownlinkDecoder {
     private var odd:UInt8?
+    private let maxSamples:Int
     public private(set) var skipped=0
-    public init(){}
+    public init(limit:Int=1920){maxSamples=min(3200,max(320,limit))}
     public mutating func take(_ bytes:Data)->[Float] {
         if bytes.isEmpty{return []}
         let first=odd
@@ -72,7 +74,7 @@ public struct DownlinkDecoder {
         let whole=(bytes.count+offset)/2
         odd=(bytes.count+offset)%2==0 ? nil:bytes.last
         guard whole>0 else{return []}
-        let start=max(0,whole-1920)
+        let start=max(0,whole-maxSamples)
         skipped+=start
         return bytes.withUnsafeBytes{ raw -> [Float] in
             var samples=[Float]();samples.reserveCapacity(whole-start)

@@ -4,6 +4,7 @@ import Air6Kit
 struct MessagesScreen:View {
     @ObservedObject var phone:Phone
     @State private var askSync=false
+    @State private var confirmAuto=false
     @State private var readAll=false
     @State private var search=""
     @State private var selected:String?
@@ -32,7 +33,7 @@ struct MessagesScreen:View {
         phone.openCompose()
     }
     private func sync(){
-        if phone.demo{Task{await phone.syncMessages()}}
+        if phone.demo || phone.smsMode != .manual {Task{await phone.syncMessages()}}
         else{askSync=true}
     }
     var body:some View {
@@ -44,9 +45,33 @@ struct MessagesScreen:View {
                 DetailHeadline(text:current?.rows.first?.phone ?? "短信")
                 if phone.serviceBusy {ProgressView().controlSize(.small)}
                 else {
-                    Button{sync()}label:{Image(systemName:"arrow.triangle.2.circlepath")}.help("同步短信").disabled(!phone.serviceAllowed)
+                    if phone.refreshingSMS {ProgressView().controlSize(.small)}
+                    else {Button{sync()}label:{Image(systemName:"arrow.triangle.2.circlepath")}.help("同步短信").disabled(!phone.serviceAllowed)}
                     Button{compose()}label:{Image(systemName:"square.and.pencil")}.help("新建短信").disabled(!phone.serviceAllowed)
                 }
+            }
+            if !phone.demo {
+                HStack(spacing:8) {
+                    Menu {
+                        Button("自动 · 只读 AirOS 数据库"){phone.setMailboxMode(.readOnly)}
+                        Button("自动 · 使用固件导入…"){confirmAuto=true}
+                        Divider()
+                        Button("仅手动同步"){phone.setMailboxMode(.manual)}
+                    } label: {Label(phone.smsMode.label,systemImage:"arrow.triangle.2.circlepath")}
+                        .fixedSize().disabled(!phone.serviceAllowed)
+                    if phone.didSync {
+                        Text("\(phone.unreadCount) 条未读 · 最近 \(phone.mailbox.count) 条")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if phone.mailbox.isEmpty,phone.radio?.unread != nil {
+                        Text("设备报告 \(phone.unreadCount) 条未读").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let d=phone.inbox.refreshed {
+                        Text(d,format:.dateTime.hour().minute().second())
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).help("上次成功同步")
+                    }
+                }
+                if !phone.mailboxError.isEmpty {InfoLabel(label:phone.mailboxError,icon:"exclamationmark.triangle.fill",tone:.orange)}
             }
             if !phone.smsResponse.isEmpty {InfoLabel(label:phone.smsResponse)}
             if let current {thread(current)}
@@ -55,17 +80,26 @@ struct MessagesScreen:View {
                 VStack(spacing:13){
                     Image(systemName:"message.fill").font(.system(size:52)).foregroundStyle(Color.ocean.gradient)
                     Text(phone.demo ? "预览模拟短信":"从设备同步短信").font(.title2.bold())
-                    Text(phone.demo ? "使用离线示例体验接收、回复和分段发送。":"登录不会自动读取正文。打开同步后可查看当前设备最近的 100 条短信。")
+                    Text(phone.demo ? "使用离线示例体验接收、回复和分段发送。":(phone.smsMode == .manual ? "选择自动同步，或点下方按钮导入设备最近的 100 条短信。":(phone.smsMode == .readOnly ? "只读取这台 Air6 的本地短信库，不主动清理基带副本。":"已开启固件自动导入，电话接通期间暂停同步。")))
                         .font(.system(size:13)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth:306).fixedSize(horizontal:false,vertical:true)
+                    if !phone.demo && phone.smsMode == .manual {
+                        Button("启用自动同步…"){confirmAuto=true}.buttonStyle(.borderedProminent).controlSize(.large)
+                            .disabled(!phone.serviceAllowed || phone.refreshingSMS)
+                    }
                     HStack{
-                        Button(phone.demo ? "载入示例":"同步短信",action:sync).buttonStyle(.borderedProminent)
+                        Button(phone.demo ? "载入示例":"同步短信",action:sync).buttonStyle(.borderedProminent).disabled(phone.refreshingSMS)
                         Button("写短信"){compose()}
                     }.controlSize(.large).disabled(!phone.serviceAllowed)
                 }.frame(maxWidth:.infinity)
                 Spacer()
             } else {inbox}
         }.padding(.horizontal,30).padding(.vertical,23)
+        .onAppear{phone.requestMailboxUpdate()}
         .sheet(isPresented:$phone.showCompose){Composer(phone:phone)}
+        .alert("允许这台设备自动导入短信？",isPresented:$confirmAuto){
+            Button("取消",role:.cancel){}
+            Button("启用固件自动导入"){phone.setMailboxMode(.firmware)}
+        }message:{Text("此选项会定期调用 AirOS 原有接口。固件可能在导入后清理基带副本，即使写库未成功也存在风险。可随时改为手动同步。")}
         .alert("从 \(phone.activeName) 同步短信？",isPresented:$askSync){
             Button("取消",role:.cancel){}
             Button("同步短信"){Task{await phone.syncMessages()}}
@@ -85,7 +119,7 @@ struct MessagesScreen:View {
                 Button("全部已读"){readAll=true}.disabled(!phone.serviceAllowed)
             }
         }
-        if conversations.isEmpty {ContentUnavailableView("没有匹配的短信",systemImage:"message")}
+        if conversations.isEmpty {ContentUnavailableView(search.isEmpty ? "没有短信":"没有匹配的短信",systemImage:"message")}
         else {
             ScrollView {
                 LazyVStack(spacing:0){

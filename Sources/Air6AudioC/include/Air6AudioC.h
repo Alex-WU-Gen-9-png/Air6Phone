@@ -16,7 +16,7 @@ uint32_t a6_play(A6Ring *p, float *out, uint32_t n);
 void a6_capture(A6Ring *p,const AudioBufferList *input,uint32_t n);
 bool a6_render(A6Ring *p,AudioBufferList *output,uint32_t n);
 typedef struct {
-    uint64_t produced, dropped, starvation, rendered, silent;
+    uint64_t produced, dropped, starvation, rendered, silent, renderedSignal;
     uint32_t queued, prime;
 } A6Counters;
 A6Counters a6_counters(A6Ring *p);

@@ -25,11 +25,26 @@ public struct MediaHealth: Equatable, Sendable {
     public var rttMS=0,p95MS=0
     public var input:Float=0,output:Float=0
     public var opus=false
+    public var micFrames=0,downFrames=0,renderBlocks=0
+    public var micNoSignal=false,downNoSignal=false,renderNoSignal=false
     public var event="",finished=false
     public var micError=false,routeSuspended=false
     public var lateUpload=false,lateDownload=false
     public init(){}
     public var droppedFrames:Int {(trimmed+319)/320}
+}
+/// A count of non-silent 20 ms windows. The threshold is -60 dBFS peak.
+/// This is not voice recognition and no samples are stored between calls.
+struct SignalBlocks {
+    private var n=0,signal=false
+    private(set) var count=0
+    mutating func visit(_ samples:[Float]){
+        for x in samples {
+            if abs(x)>0.001 {signal=true}
+            n+=1
+            if n==320 {if signal {count+=1};n=0;signal=false}
+        }
+    }
 }
 private final class InputDrain {
     let ring:LiveAudioRing
@@ -65,8 +80,9 @@ public final class MediaPipe:@unchecked Sendable {
     private var reader:InputDrain?
     private var uploader:StreamControl?,download:StreamControl?
     private var postNumber=0,downloadNumber=0,runID=0
-    private var wholeBytes=0
-    private var decoder=DownlinkDecoder()
+    private var wholeBytes=0,priorRenderedSignal=0
+    private var micLedger=SignalBlocks(),downLedger=SignalBlocks()
+    private var decoder=DownlinkDecoder(limit:3200)
     private var packets=SpeechPackets()
     private var durations=[Int]()
     private var consecutiveDL=0,consecutiveUL=0
@@ -116,6 +132,7 @@ public final class MediaPipe:@unchecked Sendable {
         if let p=ports {
             p.silence()
             let stats=p.output.stats
+            priorRenderedSignal+=stats.renderedSignal
             priorPlays+=stats.rendered;priorUnder+=stats.underruns;priorDrops+=stats.trimmed
             if let c=p.input { priorCaptureDiscard+=c.stats.trimmed*16000/c.rate }
         }
@@ -168,6 +185,7 @@ public final class MediaPipe:@unchecked Sendable {
                 for _ in 0..<8 {
                     guard let samples=try reader.next() else{break}
                     if samples.isEmpty {break}
+                    micLedger.visit(samples)
                     inputLevel=max(inputLevel,PCM.level(samples));lastMic=t
                     packets.enqueue(PCM.encode(samples))
                 }
@@ -219,7 +237,7 @@ public final class MediaPipe:@unchecked Sendable {
     private func openDownload(_ t:Double) {
         downloadNumber+=1;streamBegan=t;firstRx=0
         priorDrops+=decoder.skipped
-        decoder=DownlinkDecoder()
+        decoder=DownlinkDecoder(limit:3200)
         let id=downloadNumber
         do {
             download=try transport.download(token:token,queue:queue,block:{[weak self] chunk in
@@ -247,6 +265,7 @@ public final class MediaPipe:@unchecked Sendable {
         wholeBytes+=data.count
         health.received=wholeBytes/2
         let samples=decoder.take(data)
+        downLedger.visit(samples)
         if let ports,!samples.isEmpty {
             ports.output.write(samples)
             outputLevel=max(outputLevel,PCM.level(samples));lastOut=t
@@ -255,6 +274,11 @@ public final class MediaPipe:@unchecked Sendable {
     private func update(_ t:Double) {
         let dst=ports?.output.stats,src=ports?.input?.stats
         health.played=priorPlays+(dst?.rendered ?? 0)
+        health.micFrames=micLedger.count;health.downFrames=downLedger.count
+        health.renderBlocks=priorRenderedSignal+(dst?.renderedSignal ?? 0)
+        health.micNoSignal=running && src != nil && !muted && health.sent>=64000 && health.micFrames==0
+        health.downNoSignal=running && health.received>=64000 && health.downFrames==0
+        health.renderNoSignal=running && dst != nil && health.downFrames>=40 && health.played>=32000 && health.renderBlocks==0
         health.trimmed=priorDrops+decoder.skipped+(dst?.trimmed ?? 0)
         health.starved=priorUnder+(dst?.underruns ?? 0)
         health.upDiscarded=packets.discarded+priorCaptureDiscard+((src?.trimmed ?? 0)*16000/max(1,src?.rate ?? 1))
@@ -274,7 +298,7 @@ public final class MediaPipe:@unchecked Sendable {
         guard logEnabled else{return}
         let m=health
         // No addresses, credentials, call IDs, phone numbers or sample values.
-        let line="pcm \(phase) elapsed=\(Int((now-sessionStart)*1000)) tx=\(m.sent) rx=\(m.received) played=\(m.played) ok=\(m.txOK) err=\(m.txErrors) packet=\(m.txBatchMS) rtt=\(m.rttMS) p95=\(m.p95MS) upq=\(m.txQueueMS) downq=\(m.rxQueueMS) dropIn=\(m.upDiscarded) dropOut=\(m.trimmed) under=\(m.starved) renew=\(m.rxRestarts) route=\(m.routeRestarts) txgap=\(m.txGapMS) rxgap=\(m.rxGapMS)"
+        let line="pcm \(phase) elapsed=\(Int((now-sessionStart)*1000)) tx=\(m.sent) rx=\(m.received) played=\(m.played) ok=\(m.txOK) err=\(m.txErrors) packet=\(m.txBatchMS) rtt=\(m.rttMS) p95=\(m.p95MS) upq=\(m.txQueueMS) downq=\(m.rxQueueMS) dropIn=\(m.upDiscarded) dropOut=\(m.trimmed) under=\(m.starved) renew=\(m.rxRestarts) route=\(m.routeRestarts) txgap=\(m.txGapMS) rxgap=\(m.rxGapMS) micSig=\(m.micFrames) downSig=\(m.downFrames) renderSig=\(m.renderBlocks)"
         diagnostics.notice("\(line,privacy:.public)")
     }
     deinit {clock?.cancel();download?.cancel();uploader?.cancel()}

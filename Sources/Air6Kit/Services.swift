@@ -150,8 +150,13 @@ extension AirConnection {
     public func telemetry(_ token:String)async throws->Telemetry {
         try Telemetry(await callService(token,path:"air6-api?action=telemetry"))
     }
-    public func smsList(_ token:String)async throws->[SMSItem] {
-        try SMSItem.list(await callService(token,path:"air6-api?action=sms_list",timeout:32))
+    public func smsList(_ token:String,mode:MailboxMode = .manual)async throws->[SMSItem] {
+        if mode == .readOnly {
+            let result=try await callService(token,path:"air6-sms-snapshot",timeout:7)
+            guard (result["readOnly"] as? Bool)==true else{throw PhoneProblem.malformed}
+            return try SMSItem.list(result)
+        }
+        return try SMSItem.list(await callService(token,path:"air6-api?action=sms_list",timeout:32))
     }
     public func sms(_ action:SMSAction,token:String)async throws->Int {
         let result=try await callService(token,fields:action.fields(),timeout:88)

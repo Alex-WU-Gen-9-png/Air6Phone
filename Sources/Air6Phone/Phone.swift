@@ -11,7 +11,7 @@ enum Screen:String,CaseIterable,Identifiable {
 }
 
 @MainActor final class Phone:ObservableObject {
-    @Published var screen:Screen = .pad
+    @Published var screen:Screen = .pad {didSet{if screen == .sms && oldValue != .sms {requestMailboxUpdate()}}}
     @Published var number=""
     @Published private(set) var loggedIn=false
     @Published private(set) var joining=false
@@ -41,8 +41,22 @@ enum Screen:String,CaseIterable,Identifiable {
     @Published private(set) var readingRadio=false
     @Published var serviceNotice=""
     @Published private(set) var serviceBusy=false
-    @Published private(set) var mailbox:[SMSItem]=[]
-    @Published private(set) var didSync=false
+    @Published private(set) var inbox=Mailbox()
+    @Published private(set) var smsMode:MailboxMode = .manual
+    @Published private(set) var refreshingSMS=false
+    @Published private(set) var mailboxError=""
+    var mailbox:[SMSItem] {inbox.rows}
+    var didSync:Bool {inbox.refreshed != nil}
+    var unreadCount:Int {
+        if !didSync && mailbox.isEmpty && !demo {return radio?.unread ?? 0}
+        return inbox.unread
+    }
+    private var mailboxLoop:Task<Void,Never>?
+    private var mailboxFetch:Task<Void,Never>?
+    private var mailboxGate=MailboxGate()
+    private var nextMail=Date.distantPast
+    private var automaticMailPending=false
+    var canResumeSMS:Bool {serviceAllowed && !demo && !showCompose && !renewSheet && !manageDevices && confirming==nil && !showDisconnect && requestSMS==nil && requestIms==nil && state.idle}
     @Published private(set) var smsResponse=""
     @Published var showCompose=false
     @Published var smsTarget=""
@@ -113,6 +127,7 @@ enum Screen:String,CaseIterable,Identifiable {
         let selected=store.string(forKey:"active.device.v1")
         profile=result.first{$0.id==selected}?.device ?? result.first?.device
         remember=store.bool(forKey:pref("rememberAirOS"))
+        loadMailboxMode()
         voice.failedLogin = { [weak self] in self?.expired() }
     }
     func showError(_ text:String) {message=text}
@@ -122,6 +137,28 @@ enum Screen:String,CaseIterable,Identifiable {
     @Published var connectStage=""
     @Published private(set) var issuedAt:Date?
     private var saved:Bool {prefStore.bool(forKey:pref("hasAirOSSession"))}
+    var canResume:Bool {profile != nil && remember && saved && !loggedIn && !joining}
+    private var restoreTask:Task<Void,Never>?
+    private var restoreTries=0
+    private func stopRestore(){
+        restoreTask?.cancel();restoreTask=nil;restoreTries=0
+    }
+    private func scheduleRestore(){
+        guard restoreTries<3 else{return}
+        let delay=[2,5,12][restoreTries];restoreTries+=1
+        let epoch=cycle
+        restoreTask=Task { [weak self] in
+            try? await Task.sleep(for:.seconds(delay))
+            guard let self,!Task.isCancelled,epoch==self.cycle,self.canResume else{return}
+            self.restoreTask=nil
+            await self.resumeIfPossible()
+        }
+    }
+    func retrySavedSession() async {
+        guard canResume else{return}
+        stopRestore()
+        await resumeIfPossible()
+    }
     private func removeSaved() {
         guard let profile,saved else{return}
         if SessionVault(device:profile).remove(){
@@ -147,6 +184,7 @@ enum Screen:String,CaseIterable,Identifiable {
         guard !loggedIn,!joining else{return}
         guard let profile else{message=friendly(PhoneProblem.profile);return}
         guard !password.isEmpty else{message="请输入 AirOS 管理密码。";return}
+        stopRestore()
         await login(device:profile,password:password,savedToken:nil)
     }
     private func login(device:Device,password:String?,savedToken:String?) async {
@@ -165,6 +203,7 @@ enum Screen:String,CaseIterable,Identifiable {
                 throw PhoneProblem.sessionRejected
             }
             guard id==cycle else{return}
+            stopRestore()
             api=server;session=key;loggedIn=true;demo=false;offline=true;screen = .pad
             issuedAt=savedToken != nil ? (prefStore.object(forKey:pref("issuedAt")) as? Date):Date()
             if savedToken==nil {keepIfRequested(key)}
@@ -172,9 +211,12 @@ enum Screen:String,CaseIterable,Identifiable {
             await refresh()
             guard cycle==id else{return}
             if message.isEmpty && !reminder.isEmpty {message=reminder}
-            startPoll();startTelemetry();connectionChanged?()
+            startPoll();startTelemetry();startMailboxLoop();connectionChanged?()
         } catch {
-            if cycle==id { message=friendly(error) }
+            if cycle==id {
+                message=friendly(error)
+                if savedToken != nil && error as? PhoneProblem == .networkPermission {scheduleRestore()}
+            }
         }
     }
     func renew(_ password:String) async {
@@ -188,7 +230,7 @@ enum Screen:String,CaseIterable,Identifiable {
             let newState=try await api.status(key)
             guard cycle==stamp else{return}
             let previous=session
-            session=key;issuedAt=Date();message="";keepIfRequested(key)
+            cancelMailboxRead();session=key;issuedAt=Date();message="";keepIfRequested(key);requestMailboxUpdate()
             renewSheet=false;accept(newState)
             if previous != key {Task{await api.signOut(previous)}}
         } catch{renewingError=friendly(error)}
@@ -206,7 +248,7 @@ enum Screen:String,CaseIterable,Identifiable {
         if let server { Task{await server.signOut(key)} }
     }
     private func reset() {
-        cycle=UUID();revision+=1;pollTask?.cancel();demoTask?.cancel()
+        stopRestore();cycle=UUID();revision+=1;pollTask?.cancel();demoTask?.cancel()
         dismissRing();lastRing=nil
         clearServices()
         voice.stop();state=CallState();accepted=[:];session="";api=nil;number="";dtmf="";pending=nil
@@ -216,7 +258,7 @@ enum Screen:String,CaseIterable,Identifiable {
         connectionChanged?()
     }
     func stopForExit() {
-        pollTask?.cancel();demoTask?.cancel();dismissRing()
+        stopRestore();stopMailboxLoop();radioTask?.cancel();pollTask?.cancel();demoTask?.cancel();dismissRing()
         voice.stop(notify:false)
     }
     private func expired() {
@@ -269,6 +311,8 @@ enum Screen:String,CaseIterable,Identifiable {
         let previous=state,was=onCall
         let wasOffline=offline
         offline=false;lastSeen=Date();state=new
+        if !new.idle {cancelMailboxRead()}
+        else if was || wasOffline {requestMailboxUpdate()}
         if let command=confirming,!command.permits(old:previous,fresh:new){confirming=nil}
         if new.incoming {manageDevices=false;showCompose=false;requestSMS=nil;requestIms=nil;renewSheet=false;keypad=false;addSheet=false;showSound=false;showDisconnect=false }
         if new.invite?.id != previous.invite?.id || new.invite?.number != previous.invite?.number {ignored=false}
@@ -393,6 +437,7 @@ enum Screen:String,CaseIterable,Identifiable {
         if case .dial=command,serviceBusy {return}
         let old=state,epoch=cycle
         guard command.permits(old:old,fresh:old) else{message=friendly(PhoneProblem.ambiguous);return}
+        cancelMailboxRead()
         busy=true;revision+=1;message="";warning=""
         defer { if epoch==cycle {busy=false} }
         if demo {runSim(command);return}
@@ -470,7 +515,7 @@ extension Phone {
         guard canSwitch,target.device != profile,profiles.contains(target) else{return}
         let old=api,key=session,keep=saved
         reset()
-        profile=target.device;remember=prefStore.bool(forKey:pref("rememberAirOS"))
+        profile=target.device;remember=prefStore.bool(forKey:pref("rememberAirOS"));loadMailboxMode()
         prefStore.set(target.id,forKey:"active.device.v1")
         if let old,!keep {Task{await old.signOut(key)}}
         let stamp=cycle
@@ -490,13 +535,14 @@ extension Phone {
         if prefStore.bool(forKey:base+"hasAirOSSession") && !SessionVault(device:p.device).remove(){
             serviceNotice="钥匙串暂时无法访问，设备仍然保留。";return
         }
-        for key in ["hasAirOSSession","rememberAirOS","issuedAt"]{prefStore.removeObject(forKey:base+key)}
+        for key in ["hasAirOSSession","rememberAirOS","issuedAt","mailboxMode.v1"]{prefStore.removeObject(forKey:base+key)}
         profiles.removeAll{$0.id==p.id};persistProfiles()
     }
     private func persistProfiles(){if let data=try? JSONEncoder().encode(profiles){prefStore.set(data,forKey:"paired.devices.v1")}}
     private func clearServices(){
         radioTask?.cancel();radioTask=nil
-        radio=nil;readingRadio=false;serviceBusy=false;serviceNotice="";smsResponse="";mailbox=[];didSync=false
+        stopMailboxLoop();inbox=Mailbox();mailboxError=""
+        radio=nil;readingRadio=false;serviceBusy=false;serviceNotice="";smsResponse=""
         smsTarget="";smsBody="";smsSuccess=0;requestSMS=nil;requestIms=nil
         showCompose=false;manageDevices=false
     }
@@ -518,33 +564,107 @@ extension Phone {
         defer {if stamp==cycle {readingRadio=false}}
         do {
             let value=try await api.telemetry(session)
-            if stamp==cycle && !Task.isCancelled {radio=value;if serviceNotice.hasPrefix("设备信息"){serviceNotice=""}}
+            if stamp==cycle && !Task.isCancelled {
+                let changed=radio?.unread != value.unread
+                radio=value
+                if changed {requestMailboxUpdate()}
+                if serviceNotice.hasPrefix("设备信息"){serviceNotice=""}
+            }
         } catch {
             if stamp==cycle && !Task.isCancelled {serviceNotice="设备信息刷新失败。"+friendly(error)}
         }
     }
     func openCompose(){smsResponse="";showCompose=true}
+    private func loadMailboxMode(){
+        let saved=prefStore.string(forKey:pref("mailboxMode.v1"))
+        let initial=profile != nil && profile==original ? Bundle.main.object(forInfoDictionaryKey:"Air6DefaultSMSMode") as? String:nil
+        smsMode=MailboxMode(rawValue:saved ?? initial ?? "") ?? .manual
+    }
+    func setMailboxMode(_ mode:MailboxMode){
+        guard !demo,profile != nil,!onCall,!serviceBusy else{return}
+        stopMailboxLoop();smsMode=mode
+        prefStore.set(mode.rawValue,forKey:pref("mailboxMode.v1"))
+        mailboxError="";smsResponse=""
+        if loggedIn {startMailboxLoop()}
+    }
+    private func cancelMailboxRead(){
+        guard mailboxGate.inFlight != nil else{return}
+        mailboxGate.invalidate();mailboxFetch?.cancel();mailboxFetch=nil;refreshingSMS=false
+        nextMail=Date.distantPast
+    }
+    private func stopMailboxLoop(){
+        mailboxLoop?.cancel();mailboxLoop=nil;cancelMailboxRead()
+        mailboxGate=MailboxGate();nextMail=Date.distantPast;automaticMailPending=false
+    }
+    private func startMailboxLoop(){
+        mailboxLoop?.cancel()
+        guard smsMode != .manual,loggedIn,!demo else{return}
+        let epoch=cycle
+        nextMail=Date.distantPast
+        mailboxLoop=Task{[weak self] in
+            while !Task.isCancelled {
+                guard let self,self.loggedIn,self.cycle==epoch else{return}
+                self.runMailboxTick()
+                try? await Task.sleep(for:.seconds(1))
+            }
+        }
+    }
+    func requestMailboxUpdate(){
+        guard loggedIn,!demo,smsMode != .manual else{return}
+        automaticMailPending=true
+    }
+    private func runMailboxTick(){
+        guard canResumeSMS,!refreshingSMS,smsMode != .manual,!readingRadio else{return}
+        if automaticMailPending {
+            let floor=smsMode == .readOnly ? 2.0:10.0
+            if let date=inbox.refreshed,Date().timeIntervalSince(date)<floor {return}
+            automaticMailPending=false
+        }else if Date()<nextMail {return}
+        beginMailboxRead(manual:false)
+    }
+    private func beginMailboxRead(manual:Bool){
+        guard serviceAllowed,!demo,let api,let id=mailboxGate.begin() else{return}
+        automaticMailPending=false
+        let epoch=cycle,key=session,mode=smsMode
+        refreshingSMS=true
+        if manual {smsResponse=""}
+        mailboxFetch=Task { [weak self] in
+            do {
+                let list=try await api.smsList(key,mode:mode)
+                guard let self,!Task.isCancelled,self.cycle==epoch,self.mailboxGate.finish(id,success:true) else{return}
+                self.refreshingSMS=false;self.mailboxFetch=nil;self.mailboxError=""
+                guard !self.onCall,!self.offline,self.session==key else{self.nextMail = .distantPast;return}
+                self.inbox=Mailbox(rows:list)
+                self.nextMail=Date().addingTimeInterval(Double(mode.delay(foreground:self.screen == .sms,failures:0)))
+                if manual {self.smsResponse="已同步 \(self.mailbox.count) 条短信。"}
+            }catch {
+                guard let self,!Task.isCancelled,self.cycle==epoch,self.mailboxGate.finish(id,success:false) else{return}
+                self.mailboxFetch=nil;self.refreshingSMS=false
+                self.nextMail=Date().addingTimeInterval(Double(mode.delay(foreground:self.screen == .sms,failures:self.mailboxGate.failures)))
+                if mode == .readOnly && error as? PhoneProblem == .request(404) {
+                    self.nextMail=Date().addingTimeInterval(180)
+                    self.mailboxError="这台设备没有安装只读接口。未调用基带导入。请在同步菜单中选择可用的方式。"
+                } else {
+                    self.mailboxError=(mode == .readOnly ? "只读同步失败，已保留上次结果。":"同步失败。")+friendly(error)
+                }
+            }
+        }
+    }
     func syncMessages() async {
         guard serviceAllowed else{return}
         if demo {
-            mailbox=[
+            inbox=Mailbox(rows:[
                 SMSItem(raw:["id":1,"phone":"+1 415 555 0148","read":false,"type":"received","text":"这条消息仅用于离线预览。","timeStr":"示例"]),
                 SMSItem(raw:["id":2,"phone":"+1 415 555 0133","read":true,"type":"sent","text":"模拟发送成功。","timeStr":"示例"])
-            ].compactMap{$0}
-            didSync=true;return
+            ].compactMap{$0})
+            return
         }
-        guard let api else{return}
-        let stamp=cycle
-        serviceBusy=true;smsResponse=""
-        defer{if stamp==cycle {serviceBusy=false}}
-        do {
-            let values=try await api.smsList(session)
-            guard stamp==cycle else{return}
-            mailbox=values;didSync=true;smsResponse="已同步 \(values.count) 条短信。"
-        }catch {if stamp==cycle {smsResponse="同步失败。"+friendly(error)}}
+        beginMailboxRead(manual:true)
+        await mailboxFetch?.value
     }
     func smsAction(_ cmd:SMSAction) async {
         guard serviceAllowed else{return}
+        cancelMailboxRead()
         let stamp=cycle
         serviceBusy=true;smsResponse=""
         defer {if stamp==cycle{serviceBusy=false}}
@@ -559,15 +679,16 @@ extension Phone {
             }
             guard stamp==cycle else{return}
             switch cmd {
-            case .read(let id):if let i=mailbox.firstIndex(where:{$0.id==id}) {mailbox[i].read=true}
-            case .readAll:for i in mailbox.indices {mailbox[i].read=true}
+            case .read(let id):inbox.markRead(id)
+            case .readAll:inbox.markRead(nil)
             case .send(let d):
                 smsTarget="";smsBody="";showCompose=false
                 smsResponse=demo ? "本次为模拟发送，没有使用 SIM。":"基带已接受发送请求"+(parts>0 ? "（\(parts) 段）。":"。")
                 let next=min(0,mailbox.map(\.id).min() ?? 0)-1
-                if let item=SMSItem(raw:["id":max(1,Int.max+next-smsSuccess),"type":"sent","phone":d.recipient,"text":d.content,"timeStr":"刚刚"]){mailbox.insert(item,at:0)}
+                if let item=SMSItem(raw:["id":max(1,Int.max+next-smsSuccess),"type":"sent","phone":d.recipient,"text":d.content,"timeStr":"刚刚"]){inbox.sent(item)}
                 smsSuccess+=1
             }
+            requestMailboxUpdate()
         }catch{
             if stamp==cycle {
                 if case .send=cmd {smsResponse="未确认发送。请先核实发件记录，App 不会自动重发。"+friendly(error)}

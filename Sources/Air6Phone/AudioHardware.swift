@@ -8,6 +8,7 @@ struct Route: Identifiable, Equatable {
     let device:AudioDeviceID
     let name:String
     let hertz:Int
+    let bluetooth:Bool
     var detail:String {hertz>0 ? "\(name) · \(String(format:"%g",Double(hertz)/1000)) kHz" : name}
 }
 struct Routes: Equatable {
@@ -49,7 +50,9 @@ struct Routes: Equatable {
                   let uid=string(id,kAudioDevicePropertyDeviceUID),let name=string(id,kAudioObjectPropertyName),
                   !uid.hasPrefix("VPAUAggregate"), !name.hasPrefix("VPAUAggregate") else{continue}
             let raw=scalar(id,kAudioDevicePropertyNominalSampleRate,Double(0))
-            let device=Route(id:uid,device:id,name:name,hertz:raw>0 && raw<2_000_000 ? Int(raw):0)
+            let kind=scalar(id,kAudioDevicePropertyTransportType,UInt32(0))
+            let bt=kind==kAudioDeviceTransportTypeBluetooth || kind==kAudioDeviceTransportTypeBluetoothLE
+            let device=Route(id:uid,device:id,name:name,hertz:raw>0 && raw<2_000_000 ? Int(raw):0,bluetooth:bt)
             if hasChannels(id,kAudioDevicePropertyScopeInput){result.inputs.append(device)}
             if hasChannels(id,kAudioDevicePropertyScopeOutput){result.outputs.append(device)}
         }
@@ -77,7 +80,34 @@ final class RouteWatch {
     }
 }
 
+struct DuplexPlan:Equatable {
+    let bluetooth:Bool
+    let processing:Bool
+    let inputID:AudioDeviceID?,outputID:AudioDeviceID?
+    init(mic:Route?,speaker:Route?,manual:Bool,requestProcessing:Bool) {
+        bluetooth=mic?.bluetooth==true || speaker?.bluetooth==true
+        processing=requestProcessing && mic != nil && speaker != nil && !bluetooth && !manual
+        inputID=(manual || bluetooth) ? mic?.device:nil
+        outputID=(manual || bluetooth) ? speaker?.device:nil
+    }
+}
 @MainActor final class AudioHardware {
+    private var observers=[NSObjectProtocol]()
+    private var generation=0
+    private var inputRate:Double?,outputRate:Double?
+    private var channelsIn:AVAudioChannelCount?,channelsOut:AVAudioChannelCount?
+    var formatChanged:(()->Void)?
+    private func observe(_ e:AVAudioEngine) {
+        let at=generation
+        let observer=NotificationCenter.default.addObserver(forName:.AVAudioEngineConfigurationChange,object:e,queue:nil) { [weak self] _ in
+            // Never stop or dispose an engine on the Core Audio notification queue.
+            Task { @MainActor [weak self] in
+                guard let self,self.generation==at else{return}
+                self.formatChanged?()
+            }
+        }
+        observers.append(observer)
+    }
     private var engine:AVAudioEngine?
     private var inputEngine:AVAudioEngine?
     private var player:AVAudioPlayerNode?
@@ -96,6 +126,14 @@ final class RouteWatch {
     func stillBound() -> Bool {
         guard let engine, running else{return false}
         if let id=boundOut,engine.outputNode.auAudioUnit.deviceID != id {return false}
+        if let inputRate {
+            let f=(inputEngine ?? engine).inputNode.outputFormat(forBus:0)
+            if f.sampleRate != inputRate || f.channelCount != channelsIn {return false}
+        }
+        if let outputRate {
+            let f=engine.outputNode.outputFormat(forBus:0)
+            if f.sampleRate != outputRate || f.channelCount != channelsOut {return false}
+        }
         if let id=boundIn,(inputEngine ?? engine).inputNode.auAudioUnit.deviceID != id{return false}
         return true
     }
@@ -112,13 +150,11 @@ final class RouteWatch {
         let pickedIn=list.input(input),pickedOut=list.output(output)
         guard (!mic || pickedIn != nil),monitorOnly || pickedOut != nil else {throw PhoneProblem.media}
         let manual=(mic && !input.isEmpty) || (!monitorOnly && !output.isEmpty)
-        let vpio=processing && !manual && !monitorOnly && mic
-        let inID=(mic && manual) ? pickedIn?.device:nil
-        let outID=(!monitorOnly && manual) ? pickedOut?.device:nil
-        do {return try graph(mic:mic,monitorOnly:monitorOnly,processing:vpio,inputID:inID,outputID:outID)}
+        let plan=DuplexPlan(mic:mic ? pickedIn:nil,speaker:monitorOnly ? nil:pickedOut,manual:manual,requestProcessing:processing)
+        do {return try graph(mic:mic,monitorOnly:monitorOnly,processing:plan.processing,inputID:plan.inputID,outputID:plan.outputID)}
         catch {
             stop()
-            guard vpio else{throw error}
+            guard plan.processing else{throw error}
             do {return try graph(mic:mic,monitorOnly:monitorOnly,processing:false,inputID:nil,outputID:nil)}
             catch {stop();throw error}
         }
@@ -127,15 +163,13 @@ final class RouteWatch {
         let playback=AVAudioEngine()
         engine=playback
         boundIn=inputID;boundOut=outputID
-        if let id=outputID {try Self.route(playback.outputNode,to:id)}
+        // Open an independently selected microphone first. A Bluetooth device can
+        // renegotiate its output format as soon as the microphone becomes active.
         if processing {
             try playback.inputNode.setVoiceProcessingEnabled(true)
             voiceProcessing=playback.inputNode.isVoiceProcessingEnabled
         }
-        if !monitorOnly {
-            let out=playback.outputNode.outputFormat(forBus:0)
-            guard out.sampleRate>0,out.channelCount>0 else{throw PhoneProblem.media}
-        }
+
         if inputID != nil && !monitorOnly {inputEngine=AVAudioEngine()}
         let capture=inputEngine ?? playback
         var sourceFormat:AVAudioFormat?
@@ -145,22 +179,30 @@ final class RouteWatch {
             let fmt=node.outputFormat(forBus:0)
             guard fmt.sampleRate.isFinite,fmt.sampleRate>=8000,fmt.sampleRate<=384000,
                   fmt.channelCount>0,fmt.commonFormat == .pcmFormatFloat32 else {throw PhoneProblem.media}
-            sourceFormat=fmt
+            sourceFormat=fmt;inputRate=fmt.sampleRate;channelsIn=fmt.channelCount
         }
         let ports=try AudioPorts(inputRate:sourceFormat.map{Int($0.sampleRate.rounded())})
         activePorts=ports;applyGain()
-        if !monitorOnly {
-            let source=ports.output.makeSource()
-            playback.attach(source)
-            playback.connect(source,to:playback.mainMixerNode,format:PCM.format)
-        }
         if let sourceFormat,let entry=ports.input {
             let sink=entry.makeSink()
             capture.attach(sink)
             capture.connect(capture.inputNode,to:sink,format:sourceFormat)
         }
+        if let inputEngine {
+            inputEngine.prepare();try inputEngine.start()
+            observe(inputEngine)
+        }
+        if !monitorOnly {
+            if let id=outputID {try Self.route(playback.outputNode,to:id)}
+            let out=playback.outputNode.outputFormat(forBus:0)
+            guard out.sampleRate>0,out.channelCount>0 else{throw PhoneProblem.media}
+            outputRate=out.sampleRate;channelsOut=out.channelCount
+            let source=ports.output.makeSource()
+            playback.attach(source)
+            playback.connect(source,to:playback.mainMixerNode,format:PCM.format)
+        }
         playback.prepare();try playback.start()
-        if let inputEngine {inputEngine.prepare();try inputEngine.start()}
+        observe(playback)
         guard stillBound() else{throw PhoneProblem.media}
         inputEnabled=mic
         return ports
@@ -178,6 +220,10 @@ final class RouteWatch {
         p.scheduleBuffer(b);p.play()
     }
     func stop() {
+        generation+=1
+        for token in observers {NotificationCenter.default.removeObserver(token)}
+        observers.removeAll()
+        inputRate=nil;outputRate=nil;channelsIn=nil;channelsOut=nil
         activePorts?.silence()
         if let player,player.isPlaying{player.stop()}
         if let inputEngine,inputEngine.isRunning {inputEngine.stop()}

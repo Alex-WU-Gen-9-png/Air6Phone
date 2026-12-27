@@ -33,7 +33,7 @@ import CoreAudio
             let block=Array(UnsafeBufferPointer(start:result.floatChannelData![0],count:Int(result.frameLength)))
             guard PCM.level(block)>0.4 else{return 9}
             mix.stop()
-            guard ports.output.stats.rendered>0 else{return 11}
+            guard ports.output.stats.rendered>0,ports.output.stats.renderedSignal>0 else{return 11}
             print("AVAudioSourceNode: ring -> 16k -> native mix OK")
             return 0
         } catch {print("Hardware check failed:",(error as NSError).domain,(error as NSError).code); if (error as NSError).domain.contains("MTL") { print(error.localizedDescription) };return 10}

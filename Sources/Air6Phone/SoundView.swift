@@ -49,10 +49,12 @@ struct AudioOptions:View {
                 Image(systemName:"speaker.wave.3.fill").foregroundStyle(.secondary)
             }
             Divider()
-            Toggle("Apple 语音处理",isOn:Binding(get:{v.useVoiceProcessing},set:{v.choose(process:$0)}))
-                .toggleStyle(.switch).controlSize(.small).disabled(!v.input.isEmpty || !v.output.isEmpty)
+            Toggle("Apple 语音处理",isOn:Binding(get:{v.selectedProcessing},set:{v.choose(process:$0)}))
+                .toggleStyle(.switch).controlSize(.small).disabled(v.bluetooth || !v.input.isEmpty || !v.output.isEmpty)
                 .frame(maxWidth:.infinity,alignment:.leading)
-            if !v.input.isEmpty || !v.output.isEmpty {
+            if v.bluetooth {
+                InfoLabel(label:"已识别蓝牙音频。先接入麦克风，再按协商后的采样率开启播放。",icon:"headphones")
+            } else if !v.input.isEmpty || !v.output.isEmpty {
                 InfoLabel(label:"当前使用独立路由，建议戴耳机。将两项设为系统默认可启用回声消除。",icon:"headphones")
             } else if v.live && !v.simulation {
                 InfoLabel(label:v.processing ? "正在使用系统回声消除。" : "当前未启用回声消除。",icon:"waveform")
@@ -85,6 +87,10 @@ struct StreamReadout:View {
             HStack{Text("上行分包 / 确认耗时");Spacer();Text("\(m.txBatchMS) / \(m.rttMS) ms")}
             HStack{Text("本机上行 / 播放缓存");Spacer();Text("\(m.txQueueMS) / \(m.rxQueueMS) ms")}
             HStack{Text("缺帧 / 下行重连 / 设备恢复");Spacer();Text("\(m.starved) / \(m.rxRestarts) / \(m.routeRestarts)")}
+            HStack{Text("检测到信号");Spacer()
+                Text("麦克风"+(m.micFrames>0 ? " ✓":" —")+"  下行"+(m.downFrames>0 ? " ✓":" —")+"  渲染"+(m.renderBlocks>0 ? " ✓":" —"))
+                    .help("仅表示本通话曾检测到超过 −60 dBFS 的采样，不代表实际听感。")
+            }
             if m.upDiscarded>0 {Text("上行过期音频 \(m.upDiscarded/16) ms").foregroundStyle(.orange)}
             if v.lost>0 {Text("下行跳过约 \(v.lost) 帧").foregroundStyle(.orange)}
         }.font(.system(size:12))
@@ -106,13 +112,18 @@ struct SoundView:View {
                     HStack{
                         Button(voice.testing ? "停止拾音":"测试麦克风",systemImage:voice.testing ? "stop.fill":"mic.fill") {
                             Task{await voice.testMicrophone()}
-                        }.disabled(voice.testOutput || phone.demo)
+                        }.disabled(voice.testOutput || voice.duplexCheck || phone.demo)
                         Button(voice.testOutput ? "停止播放":"测试扬声器",systemImage:voice.testOutput ? "stop.fill":"speaker.wave.2.fill") {
                             voice.testSpeaker()
-                        }.disabled(voice.testing || phone.demo)
+                        }.disabled(voice.testing || voice.duplexCheck || phone.demo)
+                        Button(voice.duplexCheck ? "停止检查":"双向自检",systemImage:voice.duplexCheck ? "stop.fill":"waveform") {
+                            Task{await voice.testDuplex()}
+                        }.disabled(voice.testing || voice.testOutput || phone.demo).help("同时打开麦克风和扬声器，听到测试音后请说话。仅在本机完成。")
                     }.controlSize(.large)
                     if phone.demo {
                         InfoLabel(label:"模拟模式不访问麦克风或扬声器。退出模拟后即可在这里测试。")
+                    } else if voice.duplexCheck {
+                        InfoLabel(label:"听到短音后请说几句话。5 秒后结束，不录音或上传。",icon:"waveform",tone:.ocean)
                     } else if voice.testing {
                         InfoLabel(label:"请说几句话，6 秒后自动停止。仅在本机测量电平。",icon:"mic.fill",tone:.ocean)
                     } else if !voice.error.isEmpty {
@@ -178,7 +189,7 @@ struct AudioPopup:View {
             if !phone.demo && phone.state.active != nil && !phone.state.incoming {
                 HStack{
                     Button("重连语音"){Task{await phone.takeAudio()}}
-                    if !phone.state.speechOn {Button("开启 PCM"){phone.request(.enableSpeech)}}
+                    Button(phone.state.speechOn ? "重建设备音频":"开启 PCM"){phone.request(.enableSpeech)}.help("调用 AirOS 的语音开启接口，刷新基带音频路由并保留静音状态。")
                     if phone.state.ulMuted {Button("恢复送话"){phone.request(.unmuteUp)}}
                     if phone.state.dlMuted {Button("恢复听筒"){phone.request(.unmuteDown)}}
                 }.disabled(!phone.canAct)

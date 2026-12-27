@@ -26,7 +26,8 @@ struct Rail:View {
                             .foregroundStyle(chosen ? Color.ocean : .secondary)
                         Text(screen.rawValue).font(.system(size:14,weight:chosen ? .semibold:.regular))
                         Spacer()
-                        if screen == .sms,let n=phone.radio?.unread,n>0,!phone.demo {
+                        if screen == .sms,phone.unreadCount>0 {
+                            let n=phone.unreadCount
                             Text(String(n)).font(.caption.bold()).foregroundStyle(.white).padding(.horizontal,6).padding(.vertical,1).background(Color.ocean,in:Capsule())
                         }
                     }.padding(.horizontal,13).frame(height:40)
@@ -122,6 +123,10 @@ struct PairView:View {
                 }.frame(width:316,height:46).foregroundStyle(.white)
                 .background(LinearGradient(colors:[Color(red:0.02,green:0.67,blue:0.57),Color(red:0.01,green:0.55,blue:0.62)],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:14))
             }.buttonStyle(PressStyle(round:false)).padding(.top,12).disabled(phone.joining || phone.profile==nil)
+            if phone.canResume {
+                Button("重试已保存的登录"){Task{await phone.retrySavedSession()}}
+                    .buttonStyle(.plain).foregroundStyle(Color.ocean).padding(.top,10)
+            }
             if phone.message.isEmpty && phone.profile != nil {
                 Label(phone.remember ? "仅将会话保存在本机钥匙串，不保存密码":"仅在局域网连接，不保存密码",systemImage:"lock.shield")
                     .font(.system(size:12)).foregroundStyle(.secondary).padding(.top,14)

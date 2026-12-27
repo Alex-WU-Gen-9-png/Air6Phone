@@ -8,13 +8,14 @@ _Static_assert(ATOMIC_LLONG_LOCK_FREE==2 && ATOMIC_INT_LOCK_FREE==2, "requires l
 #define A6_CAP 32768u
 #define A6_MASK (A6_CAP - 1u)
 struct A6Ring {
-    _Atomic uint64_t w, r, cutoff, dropped, starved, played, silent;
+    _Atomic uint64_t w, r, cutoff, dropped, starved, played, silent, renderedSignal;
     _Atomic uint32_t target, gain, enabled;
     uint32_t limit, rate;
     bool playout;
     // Only the rendering callback accesses these fields.
     bool started;
-    uint32_t stable;
+    uint32_t stable, burstHold;
+    uint64_t previousEnd;
     float last;
     // Each atomic sample carries a position tag, even during forced overwrite.
     _Atomic uint64_t data[A6_CAP];
@@ -30,7 +31,7 @@ A6Ring *a6_new(uint32_t rate,bool playout) {
     A6Ring *p=calloc(1,sizeof(*p));
     if (!p) return NULL;
     p->rate=rate;p->playout=playout;
-    p->limit=ms(p,playout?120:80);
+    p->limit=ms(p,playout?200:80);
     p->target=ms(p,playout?40:20);
     p->gain=word(1);p->enabled=1;
     return p;
@@ -60,12 +61,31 @@ static inline uint32_t read_samples(A6Ring *p,float *out,uint32_t n,bool playout
     if(pos<cut){pos=cut;p->started=false;p->last=0;p->stable=0;}
     if(end<pos)end=pos;
     uint32_t target=atomic_load(&p->target);
+    // A 140 ms Wi-Fi burst is a late block of *fresh* audio. Discarding it
+    // down to the normal 40 ms target would provoke a second underrun.
+    if(playout){
+        if(end>p->previousEnd && end-p->previousEnd>ms(p,60))p->burstHold=ms(p,2500);
+        else p->burstHold=p->burstHold>n ? p->burstHold-n:0;
+        p->previousEnd=end;
+    }
     if (end-pos > p->limit) {
         uint32_t retain=target;
         if(playout && n>retain) retain=n>p->limit?p->limit:n;
         add(&p->dropped,end-pos-retain);
         pos=end-retain;
         fade=true;
+    }
+    // Once the network is stable, reclaim the additional delay in quiet
+    // 10 ms blocks. Never discard a speech segment just to approach the target.
+    if(playout && p->started && !p->burstHold && end-pos>target+n+ms(p,20)){
+        const uint32_t skip=ms(p,10);
+        bool quiet=true;
+        for(uint32_t i=0;i<skip;i++){
+            const uint64_t q=pos+i;
+            const uint64_t v=atomic_load_explicit(&p->data[q&A6_MASK],memory_order_relaxed);
+            if((uint32_t)(v>>32)!=(uint32_t)q || fabsf(value((uint32_t)v))>0.001f){quiet=false;break;}
+        }
+        if(quiet){pos+=skip;add(&p->dropped,skip);fade=true;}
     }
     if(playout && !p->started) {
         uint32_t minimum=n>target?n:target;
@@ -75,17 +95,20 @@ static inline uint32_t read_samples(A6Ring *p,float *out,uint32_t n,bool playout
     }
     uint32_t used=end-pos<n?(uint32_t)(end-pos):n;
     float gain=playout?value(atomic_load(&p->gain)):1;
+    bool above=false;
     for(uint32_t j=0;j<used;j++){
         uint64_t q=pos+j;
         uint64_t v=atomic_load_explicit(&p->data[q&A6_MASK],memory_order_relaxed);
         float x=(uint32_t)(v>>32)==(uint32_t)q ? value((uint32_t)v)*gain:0;
         if(fade && j<32 && playout)x=p->last+(x-p->last)*((float)(j+1)/32.f);
         out[j]=x;
+        above |= fabsf(x)>0.001f;
     }
     store(&p->r,pos+used);
     if(playout){
         if(used>0)p->last=out[used-1];
         add(&p->played,used);
+        if(above)add(&p->renderedSignal,1);
         if(used<n){
             uint32_t tail=n-used<32?n-used:32;
             for(uint32_t k=0;k<tail;k++)out[used+k]=p->last*(1.f-(float)(k+1)/tail);
@@ -132,6 +155,6 @@ A6Counters a6_counters(A6Ring *p) {
     uint64_t r=load(&p->r),c=load(&p->cutoff),w=load(&p->w);
     if(c>r)r=c;
     uint64_t q=w>r?w-r:0;
-    return (A6Counters){w,load(&p->dropped),load(&p->starved),load(&p->played),load(&p->silent),
+    return (A6Counters){w,load(&p->dropped),load(&p->starved),load(&p->played),load(&p->silent),load(&p->renderedSignal),
         (uint32_t)(q>A6_CAP?A6_CAP:q),atomic_load(&p->target)};
 }

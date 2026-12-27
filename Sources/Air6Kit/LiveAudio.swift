@@ -93,7 +93,8 @@ public struct SpeechPackets {
     private var staging=Data()
     public private(set) var discarded=0
     private var smoothed=28.0
-    public var targetMS:Int {smoothed>64 ? 80:(smoothed>39 ? 60:40)}
+    public var streaming=false
+    public var targetMS:Int {streaming ? 20:(smoothed>64 ? 80:(smoothed>39 ? 60:40))}
     public var queueMS:Int {staging.count/32}
     public init(){}
     public mutating func acknowledge(milliseconds:Double){
@@ -115,4 +116,5 @@ public struct SpeechPackets {
         return data
     }
     public mutating func clear(){staging=Data()}
+    public mutating func discardUnsent(){discarded+=staging.count/2;clear()}
 }

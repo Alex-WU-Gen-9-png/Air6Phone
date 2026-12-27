@@ -184,7 +184,7 @@ import SwiftUI
             }
         } catch {hw.stop();self.error="无法启动所选扬声器。"}
     }
-    func begin(_ api:AirConnection,token:String) {
+    func begin(_ api:AirConnection,token:String,outgoing:String?=nil) {
         guard connection==nil else{return}
         cancelTest();simulation=false
         connection=api;self.token=token
@@ -192,7 +192,8 @@ import SwiftUI
         let stamp=graphGeneration
         error="";report="";health=MediaHealth()
         activity=ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.latencyCritical],reason:"Air6 通话")
-        pipe=MediaPipe(transport:api,token:token){ [weak self] problem in
+        let wire:VoiceTransport=OpusLink.forTrial(api,outgoing:outgoing)
+        pipe=MediaPipe(transport:wire,token:token){ [weak self] problem in
             Task{@MainActor in
                 guard let self,self.graphGeneration==stamp else{return}
                 if problem == .authentication {self.failedLogin?()}

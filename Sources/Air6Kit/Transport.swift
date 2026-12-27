@@ -165,7 +165,13 @@ public protocol StreamControl: AnyObject, Sendable {func cancel()}
 extension URLSessionTask: StreamControl {}
 
 /// Data and completion callbacks are serialized on the supplied non-UI dispatch queue.
+public extension VoiceTransport {
+    var opus:Bool {false}
+    var uploadReady:Bool {true}
+}
 public protocol VoiceTransport: AnyObject,Sendable {
+    var opus:Bool {get}
+    var uploadReady:Bool {get}
     func download(token:String,queue:DispatchQueue,block:@escaping @Sendable (Data)->Void,
                   done:@escaping @Sendable (PhoneProblem)->Void) throws -> StreamControl
     func upload(_ data:Data,token:String,queue:DispatchQueue,

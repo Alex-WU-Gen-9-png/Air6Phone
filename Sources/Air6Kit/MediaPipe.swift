@@ -24,6 +24,7 @@ public struct MediaHealth: Equatable, Sendable {
     public var txBatchMS=40,txQueueMS=0,rxQueueMS=0,rxTargetMS=40
     public var rttMS=0,p95MS=0
     public var input:Float=0,output:Float=0
+    public var opus=false
     public var event="",finished=false
     public var micError=false,routeSuspended=false
     public var lateUpload=false,lateDownload=false
@@ -184,6 +185,8 @@ public final class MediaPipe:@unchecked Sendable {
         if t>=nextStats {emit("tick");nextStats=t+1}
     }
     private func sendIfPossible(_ t:Double) {
+        packets.streaming=transport.opus
+        guard transport.uploadReady else{packets.discardUnsent();return}
         guard running,!muted,ports?.input != nil,uploader==nil,t>=nextUp,let pcm=packets.pop() else{return}
         postNumber+=1
         let id=postNumber,n=pcm.count/2
@@ -255,7 +258,7 @@ public final class MediaPipe:@unchecked Sendable {
         health.trimmed=priorDrops+decoder.skipped+(dst?.trimmed ?? 0)
         health.starved=priorUnder+(dst?.underruns ?? 0)
         health.upDiscarded=packets.discarded+priorCaptureDiscard+((src?.trimmed ?? 0)*16000/max(1,src?.rate ?? 1))
-        health.txBatchMS=packets.targetMS
+        health.opus=transport.opus;health.txBatchMS=packets.targetMS
         health.txQueueMS=packets.queueMS+(src?.queueMS ?? 0)
         health.rxQueueMS=dst?.queueMS ?? 0;health.rxTargetMS=dst?.targetMS ?? 0
         if !durations.isEmpty {health.p95MS=durations.sorted()[Int(Double(durations.count-1)*0.95)]}

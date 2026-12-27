@@ -79,7 +79,7 @@ struct StreamReadout:View {
                 Text(String(format:"%.1f 秒",Double(v.received)/PCM.rate)).monospacedDigit()
             }
             let m=v.health
-            HStack{Text("自适应 PCM").foregroundStyle(.secondary);Spacer()
+            HStack{Text(m.opus ? "Opus · 24 kbit/s":"自适应 PCM").foregroundStyle(.secondary);Spacer()
                 Text(m.rxTargetMS>40 || m.txBatchMS>40 ? "抗抖动":"低延迟").foregroundStyle(Color.ocean)
             }
             HStack{Text("上行分包 / 确认耗时");Spacer();Text("\(m.txBatchMS) / \(m.rttMS) ms")}
@@ -151,7 +151,7 @@ struct SoundView:View {
                 HStack{
                     Text(Signal.accelerated ? "Metal 波形":"原生二维波形")
                     Spacer()
-                    Text("自适应 PCM · \(Int(PCM.rate/1000)) kHz · 16 bit · 单声道")
+                    Text(voice.live && voice.health.opus ? "局域网 Opus · 20 ms · 单声道":"自适应 PCM · \(Int(PCM.rate/1000)) kHz · 16 bit · 单声道")
                 }.font(.caption).foregroundStyle(.secondary)
             }.padding(.horizontal,34).padding(.vertical,22).frame(maxWidth:630)
             .frame(maxWidth:.infinity)

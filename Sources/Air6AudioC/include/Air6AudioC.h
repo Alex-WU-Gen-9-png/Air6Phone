@@ -20,3 +20,10 @@ typedef struct {
     uint32_t queued, prime;
 } A6Counters;
 A6Counters a6_counters(A6Ring *p);
+
+// 20 ms frames, 640 PCM bytes and 60 Opus bytes. Callers check sizes.
+typedef struct A6Codec A6Codec;
+A6Codec *a6_codec_new(void);
+void a6_codec_free(A6Codec *);
+bool a6_opus_send(A6Codec *,const uint8_t *raw,uint8_t *out);
+bool a6_opus_recv(A6Codec *,const uint8_t *packet,uint8_t *raw);

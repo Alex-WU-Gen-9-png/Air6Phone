@@ -5,18 +5,27 @@ import Security
 /// A device is paired at build time, using only the public certificate fingerprint.
 public struct Device: Codable, Equatable, Sendable {
     public let address: String
+    public let port:Int
+    public var endpoint:String {port==443 ? address:address+":"+String(port)}
+    public var identity:String {Self.sha(Data((endpoint+"|"+certificateSHA256).utf8))}
+    static func sha(_ data:Data)->String {SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()}
+    enum CodingKeys:String,CodingKey{case address,port,certificateSHA256}
+    public init(from decoder:Decoder) throws {
+        let values=try decoder.container(keyedBy:CodingKeys.self)
+        try self.init(address:values.decode(String.self,forKey:.address),certificateSHA256:values.decode(String.self,forKey:.certificateSHA256),port:values.decodeIfPresent(Int.self,forKey:.port) ?? 443)
+    }
     public let certificateSHA256: String
-    public init(address: String, certificateSHA256: String) throws {
+    public init(address: String, certificateSHA256: String, port:Int=443) throws {
         let pieces=address.split(separator:".",omittingEmptySubsequences:false)
         let parts=pieces.compactMap { UInt8($0) }
-        guard parts.count==4, pieces.count==4, parts.map({String($0)}).joined(separator:".")==address,
+        guard (1...65535).contains(port),parts.count==4, pieces.count==4, parts.map({String($0)}).joined(separator:".")==address,
               parts[0]==10 || (parts[0]==192 && parts[1]==168) || (parts[0]==172 && (16...31).contains(parts[1])),
               certificateSHA256.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil else {throw PhoneProblem.profile}
-        self.address=address; self.certificateSHA256=certificateSHA256
+        self.port=port;self.address=address; self.certificateSHA256=certificateSHA256
     }
     public static func load(_ url: URL) throws -> Device {
         let d=try PropertyListDecoder().decode(Self.self,from:Data(contentsOf:url))
-        return try Device(address:d.address,certificateSHA256:d.certificateSHA256)
+        return d
     }
     public func matches(_ der:Data) -> Bool {
         SHA256.hash(data:der).map{String(format:"%02x",$0)}.joined() == certificateSHA256
@@ -27,8 +36,8 @@ public enum VoiceDirection: String { case dl, ul, stop }
 public struct APIRequests {
     let device: Device
     public init(_ device:Device) { self.device=device }
-    private func build(_ path:String, token:String?=nil, body:Data?=nil, type:String="application/json",timeout:Double=7) throws -> URLRequest {
-        guard let url=URL(string:"https://\(device.address)/cgi-bin/"+path) else {throw PhoneProblem.profile}
+    func build(_ path:String, token:String?=nil, body:Data?=nil, type:String="application/json",timeout:Double=7) throws -> URLRequest {
+        guard let url=URL(string:"https://\(device.endpoint)/cgi-bin/"+path) else {throw PhoneProblem.profile}
         var r=URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:timeout)
         r.httpShouldHandleCookies=false
         r.httpMethod = body == nil ? "GET":"POST"
@@ -116,7 +125,7 @@ private class TrustDelegate: NSObject,URLSessionTaskDelegate,@unchecked Sendable
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         let s=challenge.protectionSpace
-        guard s.authenticationMethod==NSURLAuthenticationMethodServerTrust, s.host==device.address, s.port==443,
+        guard s.authenticationMethod==NSURLAuthenticationMethodServerTrust, s.host==device.address, s.port==device.port,
               let trust=s.serverTrust,let chain=SecTrustCopyCertificateChain(trust) as? [SecCertificate],
               let leaf=chain.first,device.matches(SecCertificateCopyData(leaf) as Data),
               SecTrustSetPolicies(trust,SecPolicyCreateBasicX509())==errSecSuccess,
@@ -152,10 +161,24 @@ private class TrustDelegate: NSObject,URLSessionTaskDelegate,@unchecked Sendable
     }
 }
 
+public protocol StreamControl: AnyObject, Sendable {func cancel()}
+extension URLSessionTask: StreamControl {}
+
+/// Data and completion callbacks are serialized on the supplied non-UI dispatch queue.
+public protocol VoiceTransport: AnyObject,Sendable {
+    func download(token:String,queue:DispatchQueue,block:@escaping @Sendable (Data)->Void,
+                  done:@escaping @Sendable (PhoneProblem)->Void) throws -> StreamControl
+    func upload(_ data:Data,token:String,queue:DispatchQueue,
+                done:@escaping @Sendable (PhoneProblem?)->Void) throws -> StreamControl
+}
+
 private final class DownloadDelegate:TrustDelegate,URLSessionDataDelegate,@unchecked Sendable {
-    typealias Output=AsyncThrowingStream<Data,Error>.Continuation
-    let output:Output
-    init(device:Device, output:Output) {self.output=output;super.init(device)}
+    let block:@Sendable (Data)->Void
+    let done:@Sendable (PhoneProblem)->Void
+    private var rejected:PhoneProblem?
+    init(device:Device, block:@escaping @Sendable (Data)->Void,done:@escaping @Sendable (PhoneProblem)->Void) {
+        self.block=block;self.done=done;super.init(device)
+    }
     func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,
                     completionHandler:@escaping(URLSession.ResponseDisposition)->Void) {
         do {
@@ -163,15 +186,15 @@ private final class DownloadDelegate:TrustDelegate,URLSessionDataDelegate,@unche
             try Reply.check(r.statusCode)
             guard r.statusCode==200,["application/octet-stream","audio/pcm","audio/raw"].contains(r.mimeType ?? "") else {throw PhoneProblem.media}
             completionHandler(.allow)
-        } catch {output.finish(throwing:error);completionHandler(.cancel)}
+        } catch {rejected=error as? PhoneProblem ?? .media;completionHandler(.cancel)}
     }
     func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data) {
-        if !data.isEmpty {
-            if case .dropped = output.yield(data) { output.finish(throwing:PhoneProblem.media);dataTask.cancel() }
-        }
+        // A burst is drained into an overwrite-capable PCM ring. Never cancel on local pressure.
+        if !data.isEmpty && rejected==nil {block(data)}
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?) {
-        if let error {output.finish(throwing:mapped(error))} else { output.finish() }
+        let problem=rejected ?? error.flatMap{mapped($0) as? PhoneProblem} ?? .media
+        done(problem)
         session.finishTasksAndInvalidate()
     }
 }
@@ -187,7 +210,7 @@ public final class AirConnection: @unchecked Sendable {
         session=URLSession(configuration:TrustDelegate.configuration(),delegate:pin,delegateQueue:nil)
     }
     deinit {session.invalidateAndCancel()}
-    private func fetch(_ request:URLRequest) async throws -> (Data,Int) {
+    func fetch(_ request:URLRequest) async throws -> (Data,Int) {
         do {
             try Task.checkCancellation()
             let (data,response)=try await session.data(for:request)
@@ -230,25 +253,44 @@ public final class AirConnection: @unchecked Sendable {
         guard obj["ok"] as? Bool==true else { throw PhoneProblem.rejected }
         return try? Reply.status(obj)
     }
-    public func sendPCM(_ data:Data,token:String) async throws {
-        let (_,code)=try await fetch(req.audio(.ul,token:token,pcm:data))
-        try Reply.check(code)
-        guard code==204 else {throw PhoneProblem.media}
-    }
     public func stopAudio(_ token:String) async {
         _ = try? await fetch(req.audio(.stop,token:token))
     }
-    public func receivePCM(_ token:String) throws -> AsyncThrowingStream<Data,Error> {
-        let request=try req.audio(.dl,token:token)
-        return AsyncThrowingStream(bufferingPolicy:.bufferingOldest(20)) { output in
-            let delegate=DownloadDelegate(device:device,output:output)
-            let transport=URLSession(configuration:TrustDelegate.configuration(),delegate:delegate,delegateQueue:nil)
-            let task=transport.dataTask(with:request)
-            output.onTermination={ @Sendable _ in
-                task.cancel()
-                transport.invalidateAndCancel()
-            }
-            task.resume()
+}
+
+extension AirConnection:VoiceTransport {
+    public func download(token:String,queue:DispatchQueue,block:@escaping @Sendable (Data)->Void,
+                         done:@escaping @Sendable (PhoneProblem)->Void) throws -> StreamControl {
+        var request=try req.audio(.dl,token:token)
+        request.networkServiceType = .responsiveAV
+        let delegate=DownloadDelegate(device:device,block:block,done:done)
+        let operations=OperationQueue()
+        operations.qualityOfService = .userInitiated
+        operations.maxConcurrentOperationCount=1
+        operations.underlyingQueue=queue
+        let transport=URLSession(configuration:TrustDelegate.configuration(),delegate:delegate,delegateQueue:operations)
+        let task=transport.dataTask(with:request)
+        task.priority=URLSessionTask.highPriority;task.resume()
+        return task
+    }
+    public func upload(_ data:Data,token:String,queue:DispatchQueue,
+                       done:@escaping @Sendable (PhoneProblem?)->Void) throws -> StreamControl {
+        var request=try req.audio(.ul,token:token,pcm:data)
+        request.networkServiceType = .responsiveAV
+        let task=session.dataTask(with:request){[pin] _,response,error in
+            let problem:PhoneProblem?
+            if let error {problem=pin.mapped(error) as? PhoneProblem ?? .network}
+            else if let code=(response as? HTTPURLResponse)?.statusCode {
+                switch code {
+                case 204:problem=nil
+                case 401:problem = .authentication
+                case 403:problem = .forbidden
+                default:problem = .request(code)
+                }
+            }else{problem = .media}
+            queue.async{done(problem)}
         }
+        task.priority=URLSessionTask.highPriority;task.resume()
+        return task
     }
 }

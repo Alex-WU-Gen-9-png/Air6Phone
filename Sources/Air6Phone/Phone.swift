@@ -5,9 +5,9 @@ import Air6Kit
 import AVFoundation
 
 enum Screen:String,CaseIterable,Identifiable {
-    case pad="拨号键盘",recents="最近通话",sound="声音与设备"
+    case pad="拨号键盘",recents="最近通话",sms="短信",ims="IMS 与网络",sound="声音与设备"
     var id:String {rawValue}
-    var symbol:String {switch self{case .pad:return "circle.grid.3x3.fill";case .recents:return "clock.fill";case .sound:return "waveform"}}
+    var symbol:String {switch self{case .pad:return "circle.grid.3x3.fill";case .recents:return "clock.fill";case .sms:return "message.fill";case .ims:return "antenna.radiowaves.left.and.right";case .sound:return "waveform"}}
 }
 
 @MainActor final class Phone:ObservableObject {
@@ -34,7 +34,38 @@ enum Screen:String,CaseIterable,Identifiable {
     @Published var showDisconnect=false
     @Published var ongoingHere=false
     let voice=Voice()
-    let profile:Device?
+    @Published private(set) var profiles:[DeviceProfile]=[]
+    @Published private(set) var profile:Device?
+    @Published var manageDevices=false
+    @Published private(set) var radio:Telemetry?
+    @Published private(set) var readingRadio=false
+    @Published var serviceNotice=""
+    @Published private(set) var serviceBusy=false
+    @Published private(set) var mailbox:[SMSItem]=[]
+    @Published private(set) var didSync=false
+    @Published private(set) var smsResponse=""
+    @Published var showCompose=false
+    @Published var smsTarget=""
+    @Published var smsBody=""
+    @Published var requestSMS:SMSDraft?
+    @Published private(set) var smsSuccess=0
+    @Published var requestIms:IMSSetting?
+    @Published var systemRingEnabled=UserDefaults.standard.bool(forKey:"systemRingEnabled")
+    @Published var notificationStatus=""
+    var toggleAlerts:((Bool)->Void)?
+    var simulateNotification:(()->Void)?
+    private var radioTask:Task<Void,Never>?
+    private var prefStore:UserDefaults
+    private var original:Device?
+    var canSwitch:Bool {!busy && !onCall && !joining && !serviceBusy && !demo}
+    var serviceAllowed:Bool {loggedIn && !offline && !busy && !onCall && !serviceBusy && !joining}
+    var activeName:String {profiles.first{$0.device==profile}?.name ?? "AirOS"}
+    var simName:String {demo ? "模拟线路":radio?.carrier ?? activeName}
+    var imsStatus:String {demo ? "模拟模式":state.details.label}
+    private func pref(_ name:String)->String {
+        guard let profile,profile != original else{return name}
+        return "profile."+profile.identity+"."+name
+    }
     private var api:AirConnection?
     private var session=""
     private var cycle=UUID()
@@ -54,7 +85,7 @@ enum Screen:String,CaseIterable,Identifiable {
     var returnToMain:(()->Void)?
     var onCall:Bool { !state.idle || pending != nil }
     var canAct:Bool { loggedIn && !busy && !offline }
-    var profileLabel:String {profile?.address ?? "未配对"}
+    var profileLabel:String {profile?.endpoint ?? "未配对"}
     var displayNumber:String {state.foreground?.pretty ?? pending ?? "未知号码"}
     var phase:String {
         if state.conference {return "会议通话"}
@@ -68,31 +99,43 @@ enum Screen:String,CaseIterable,Identifiable {
         guard let line=state.foreground,let saved=accepted[line.id] else{return false}
         return Telephone.matches(saved,line.number)
     }
-    init() {
-        profile=Bundle.main.url(forResource:"Device",withExtension:"plist").flatMap{ try? Device.load($0) }
+    init(store:UserDefaults = .standard,bundled:Device?=SessionVault.original) {
+        prefStore=store;original=bundled
+        var result=[DeviceProfile]()
+        if let bundled {result.append(DeviceProfile(name:"Air6",device:bundled))}
+        if let data=store.data(forKey:"paired.devices.v1"),let saved=try? JSONDecoder().decode([DeviceProfile].self,from:data){
+            for item in saved {
+                if let index=result.firstIndex(where:{$0.device==item.device}) {result[index]=item}
+                else{result.append(item)}
+            }
+        }
+        profiles=result
+        let selected=store.string(forKey:"active.device.v1")
+        profile=result.first{$0.id==selected}?.device ?? result.first?.device
+        remember=store.bool(forKey:pref("rememberAirOS"))
         voice.failedLogin = { [weak self] in self?.expired() }
     }
     func showError(_ text:String) {message=text}
-    @Published var remember=UserDefaults.standard.bool(forKey:"rememberAirOS")
+    @Published var remember=false
     @Published var renewSheet=false
     @Published var renewingError=""
     @Published var connectStage=""
     @Published private(set) var issuedAt:Date?
-    private var saved:Bool {UserDefaults.standard.bool(forKey:"hasAirOSSession")}
+    private var saved:Bool {prefStore.bool(forKey:pref("hasAirOSSession"))}
     private func removeSaved() {
         guard let profile,saved else{return}
         if SessionVault(device:profile).remove(){
-            UserDefaults.standard.removeObject(forKey:"hasAirOSSession")
-            UserDefaults.standard.removeObject(forKey:"issuedAt")
+            prefStore.removeObject(forKey:pref("hasAirOSSession"))
+            prefStore.removeObject(forKey:pref("issuedAt"))
         }
     }
     private func keepIfRequested(_ key:String) {
         guard let profile else{return}
-        UserDefaults.standard.set(remember,forKey:"rememberAirOS")
+        prefStore.set(remember,forKey:pref("rememberAirOS"))
         guard remember else{removeSaved();return}
         if SessionVault(device:profile).store(key) {
-            UserDefaults.standard.set(true,forKey:"hasAirOSSession")
-            UserDefaults.standard.set(issuedAt ?? Date(),forKey:"issuedAt")
+            prefStore.set(true,forKey:pref("hasAirOSSession"))
+            prefStore.set(issuedAt ?? Date(),forKey:pref("issuedAt"))
         } else {message="已连接，但钥匙串未能保存会话。本次登录在退出 App 后失效。"}
     }
     func resumeIfPossible() async {
@@ -123,19 +166,19 @@ enum Screen:String,CaseIterable,Identifiable {
             }
             guard id==cycle else{return}
             api=server;session=key;loggedIn=true;demo=false;offline=true;screen = .pad
-            issuedAt=savedToken != nil ? (UserDefaults.standard.object(forKey:"issuedAt") as? Date):Date()
+            issuedAt=savedToken != nil ? (prefStore.object(forKey:pref("issuedAt")) as? Date):Date()
             if savedToken==nil {keepIfRequested(key)}
             let reminder=message
             await refresh()
             guard cycle==id else{return}
             if message.isEmpty && !reminder.isEmpty {message=reminder}
-            startPoll();connectionChanged?()
+            startPoll();startTelemetry();connectionChanged?()
         } catch {
             if cycle==id { message=friendly(error) }
         }
     }
     func renew(_ password:String) async {
-        guard let api,loggedIn,!demo,!busy,!onCall,!password.isEmpty else{return}
+        guard let api,loggedIn,!demo,!busy,!onCall,!serviceBusy,!password.isEmpty else{return}
         let stamp=cycle
         busy=true;revision+=1;renewingError=""
         defer{if cycle==stamp{busy=false}}
@@ -156,7 +199,7 @@ enum Screen:String,CaseIterable,Identifiable {
         accept(demoDevice.state);connectionChanged?()
     }
     func disconnect() {
-        guard !onCall || demo else{message="请先结束通话，再断开设备。";return}
+        guard (!onCall || demo) && !serviceBusy else{message="请先结束通话，再断开设备。";return}
         let server=api,key=session
         if !demo {removeSaved()}
         reset()
@@ -165,6 +208,7 @@ enum Screen:String,CaseIterable,Identifiable {
     private func reset() {
         cycle=UUID();revision+=1;pollTask?.cancel();demoTask?.cancel()
         dismissRing();lastRing=nil
+        clearServices()
         voice.stop();state=CallState();accepted=[:];session="";api=nil;number="";dtmf="";pending=nil
         loggedIn=false;demo=false;offline=false;busy=false;message="";warning="";screen = .pad
         confirming=nil;showDisconnect=false;showSound=false;addSheet=false;keypad=false
@@ -226,7 +270,7 @@ enum Screen:String,CaseIterable,Identifiable {
         let wasOffline=offline
         offline=false;lastSeen=Date();state=new
         if let command=confirming,!command.permits(old:previous,fresh:new){confirming=nil}
-        if new.incoming { renewSheet=false;keypad=false;addSheet=false;showSound=false;showDisconnect=false }
+        if new.incoming {manageDevices=false;showCompose=false;requestSMS=nil;requestIms=nil;renewSheet=false;keypad=false;addSheet=false;showSound=false;showDisconnect=false }
         if new.invite?.id != previous.invite?.id || new.invite?.number != previous.invite?.number {ignored=false}
         if let invite=new.invite,!ignored {
             let key=invite.id+"/"+invite.number
@@ -265,7 +309,7 @@ enum Screen:String,CaseIterable,Identifiable {
         }
         ongoingHere=allowed
         guard allowed else {
-            if voice.live || voice.suspended { handoffTask=voice.stop(notify:state.idle); }
+            if voice.live || voice.suspended { handoffTask=voice.stop(notify:state.idle,preserveMute:true); }
             return
         }
         guard !voice.live,!voice.suspended else{return}
@@ -294,7 +338,7 @@ enum Screen:String,CaseIterable,Identifiable {
             guard stamp==cycle else{return}
             guard fresh.sameGroup(as:before) else{accept(fresh);throw PhoneProblem.ambiguous}
             for l in fresh.lines where l.established {accepted[l.id]=l.number}
-            if voice.suspended || voice.live {handoffTask=voice.stop()}
+            if voice.suspended || voice.live {handoffTask=voice.stop(preserveMute:true)}
             accept(fresh)
         } catch {if stamp==cycle {if error as? PhoneProblem == .ambiguous{message=friendly(error)}else{handleFailure(error)}}}
     }
@@ -332,6 +376,7 @@ enum Screen:String,CaseIterable,Identifiable {
     }
     func request(_ command:PhoneCommand) {
         guard canAct else{return}
+        if case .dial=command,serviceBusy {message="设备正在处理短信或网络设置，请稍候。";return}
         guard (try? command.payload()) != nil else {message=friendly(PhoneProblem.invalidNumber);return}
         guard command.permits(old:state,fresh:state) else{message=friendly(PhoneProblem.ambiguous);return}
         if !demo {
@@ -344,6 +389,7 @@ enum Screen:String,CaseIterable,Identifiable {
     }
     func perform(_ command:PhoneCommand) async {
         guard canAct else{return}
+        if case .dial=command,serviceBusy {return}
         let old=state,epoch=cycle
         guard command.permits(old:old,fresh:old) else{message=friendly(PhoneProblem.ambiguous);return}
         busy=true;revision+=1;message="";warning=""
@@ -415,5 +461,138 @@ enum Screen:String,CaseIterable,Identifiable {
     }
     func demoTick() {
         if demo && voice.live {voice.demoLevels(Date().timeIntervalSinceReferenceDate)}
+    }
+}
+
+extension Phone {
+    func switchTo(_ target:DeviceProfile) {
+        guard canSwitch,target.device != profile,profiles.contains(target) else{return}
+        let old=api,key=session,keep=saved
+        reset()
+        profile=target.device;remember=prefStore.bool(forKey:pref("rememberAirOS"))
+        prefStore.set(target.id,forKey:"active.device.v1")
+        if let old,!keep {Task{await old.signOut(key)}}
+        let stamp=cycle
+        Task{if stamp==cycle {await resumeIfPossible()}}
+    }
+    func saveProfile(_ p:DeviceProfile,activate:Bool) {
+        guard canSwitch else{return}
+        if let i=profiles.firstIndex(where:{$0.device==p.device}){profiles[i]=p}
+        else{profiles.append(p)}
+        persistProfiles()
+        if activate && p.device != profile {switchTo(p)}
+    }
+    func isRemovable(_ p:DeviceProfile)->Bool {canSwitch && p.device != profile && p.device != original}
+    func forget(_ p:DeviceProfile) {
+        guard isRemovable(p) else{return}
+        let base="profile."+p.id+"."
+        if prefStore.bool(forKey:base+"hasAirOSSession") && !SessionVault(device:p.device).remove(){
+            serviceNotice="钥匙串暂时无法访问，设备仍然保留。";return
+        }
+        for key in ["hasAirOSSession","rememberAirOS","issuedAt"]{prefStore.removeObject(forKey:base+key)}
+        profiles.removeAll{$0.id==p.id};persistProfiles()
+    }
+    private func persistProfiles(){if let data=try? JSONEncoder().encode(profiles){prefStore.set(data,forKey:"paired.devices.v1")}}
+    private func clearServices(){
+        radioTask?.cancel();radioTask=nil
+        radio=nil;readingRadio=false;serviceBusy=false;serviceNotice="";smsResponse="";mailbox=[];didSync=false
+        smsTarget="";smsBody="";smsSuccess=0;requestSMS=nil;requestIms=nil
+        showCompose=false;manageDevices=false
+    }
+    private func startTelemetry(){
+        radioTask?.cancel()
+        let stamp=cycle
+        radioTask=Task{[weak self] in
+            while !Task.isCancelled {
+                guard let self,self.loggedIn,self.cycle==stamp,!self.demo else{return}
+                if self.serviceAllowed {await self.refreshRadio()}
+                try? await Task.sleep(for:.seconds(self.screen == .ims ? 12:40))
+            }
+        }
+    }
+    func refreshRadio() async {
+        guard serviceAllowed,!readingRadio,!demo,let api else{return}
+        let stamp=cycle
+        readingRadio=true
+        defer {if stamp==cycle {readingRadio=false}}
+        do {
+            let value=try await api.telemetry(session)
+            if stamp==cycle && !Task.isCancelled {radio=value;if serviceNotice.hasPrefix("设备信息"){serviceNotice=""}}
+        } catch {
+            if stamp==cycle && !Task.isCancelled {serviceNotice="设备信息刷新失败。"+friendly(error)}
+        }
+    }
+    func openCompose(){smsResponse="";showCompose=true}
+    func syncMessages() async {
+        guard serviceAllowed else{return}
+        if demo {
+            mailbox=[
+                SMSItem(raw:["id":1,"phone":"+1 415 555 0148","read":false,"type":"received","text":"这条消息仅用于离线预览。","timeStr":"示例"]),
+                SMSItem(raw:["id":2,"phone":"+1 415 555 0133","read":true,"type":"sent","text":"模拟发送成功。","timeStr":"示例"])
+            ].compactMap{$0}
+            didSync=true;return
+        }
+        guard let api else{return}
+        let stamp=cycle
+        serviceBusy=true;smsResponse=""
+        defer{if stamp==cycle {serviceBusy=false}}
+        do {
+            let values=try await api.smsList(session)
+            guard stamp==cycle else{return}
+            mailbox=values;didSync=true;smsResponse="已同步 \(values.count) 条短信。"
+        }catch {if stamp==cycle {smsResponse="同步失败。"+friendly(error)}}
+    }
+    func smsAction(_ cmd:SMSAction) async {
+        guard serviceAllowed else{return}
+        let stamp=cycle
+        serviceBusy=true;smsResponse=""
+        defer {if stamp==cycle{serviceBusy=false}}
+        do {
+            var parts=0
+            if !demo {
+                guard let api else{return}
+                let check=try await api.status(session)
+                guard stamp==cycle else{return}
+                guard check.idle && !onCall else{throw PhoneProblem.busy}
+                parts=try await api.sms(cmd,token:session)
+            }
+            guard stamp==cycle else{return}
+            switch cmd {
+            case .read(let id):if let i=mailbox.firstIndex(where:{$0.id==id}) {mailbox[i].read=true}
+            case .readAll:for i in mailbox.indices {mailbox[i].read=true}
+            case .send(let d):
+                smsTarget="";smsBody="";showCompose=false
+                smsResponse=demo ? "本次为模拟发送，没有使用 SIM。":"基带已接受发送请求"+(parts>0 ? "（\(parts) 段）。":"。")
+                let next=min(0,mailbox.map(\.id).min() ?? 0)-1
+                if let item=SMSItem(raw:["id":max(1,Int.max+next-smsSuccess),"type":"sent","phone":d.recipient,"text":d.content,"timeStr":"刚刚"]){mailbox.insert(item,at:0)}
+                smsSuccess+=1
+            }
+        }catch{
+            if stamp==cycle {
+                if case .send=cmd {smsResponse="未确认发送。请先核实发件记录，App 不会自动重发。"+friendly(error)}
+                else {smsResponse=friendly(error)}
+            }
+        }
+    }
+    func applyIMS(_ setting:IMSSetting) async {
+        guard serviceAllowed,!demo,let api,!readingRadio else{return}
+        let stamp=cycle
+        serviceBusy=true;serviceNotice=""
+        defer{if stamp==cycle {serviceBusy=false}}
+        do {
+            let fresh=try await api.status(session)
+            guard stamp==cycle else{return}
+            guard fresh.idle && !onCall && fresh.details.apn==state.details.apn && fresh.details.enabled==state.details.enabled else{throw PhoneProblem.ambiguous}
+            let response=try await api.applyIMS(setting,token:session)
+            guard stamp==cycle else{return}
+            let after=try await api.status(session)
+            guard stamp==cycle else{return}
+            accept(after)
+            switch setting {
+            case .enabled(let e):guard response.details.enabled==e && after.details.enabled==e else{throw PhoneProblem.rejected}
+            case .apn(let s):guard after.details.apn==s && after.details.enabled==true else{throw PhoneProblem.rejected}
+            }
+            serviceNotice="设备已确认 IMS 设置，注册状态将继续刷新。"
+        }catch{if stamp==cycle{serviceNotice="没有确认 IMS 变更。"+friendly(error)}}
     }
 }

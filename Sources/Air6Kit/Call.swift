@@ -109,6 +109,7 @@ public struct Recent: Identifiable, Equatable, Sendable {
 
 public struct CallState: Sendable {
     public let ims: Bool, speechReady: Bool, speechOn: Bool, ulMuted: Bool, dlMuted: Bool
+    public let details:IMSDetails
     public let volume:Int
     public let count: Int
     public let incoming: Bool
@@ -118,8 +119,9 @@ public struct CallState: Sendable {
     public var idle: Bool { count == 0 && !incoming && lines.isEmpty }
     public var single: Bool { count == 1 && lines.count == 1 && first?.multiparty != true }
     public init(ims: Bool = false, speechReady: Bool = false, speechOn: Bool = false,
-                ulMuted: Bool = false, dlMuted: Bool = false, count: Int = 0, volume:Int=5,
+                ulMuted: Bool = false, dlMuted: Bool = false, count: Int = 0, volume:Int=5, details:IMSDetails=IMSDetails(),
                 incoming: Bool = false, lines: [Line] = [], recent: [Recent] = []) {
+        self.details=details
         self.volume=max(1,min(7,volume));self.ims=ims; self.speechReady=speechReady; self.speechOn=speechOn
         self.ulMuted=ulMuted; self.dlMuted=dlMuted; self.count=max(count,lines.count)
         self.incoming=incoming; self.lines=lines; self.recent=recent
@@ -135,7 +137,7 @@ public struct CallState: Sendable {
         }
         return .init(ims:flag(row["imsRegistered"]), speechReady:flag(row["speechDaemonRunning"]),
                      speechOn:flag(row["speechOn"]),ulMuted:flag(row["ulMuted"]),dlMuted:flag(row["dlMuted"]),
-                     count:n, volume:Int(field(row["volumeLevel"])) ?? 5, incoming:flag(row["hasIncoming"]) || lines.contains{$0.ringing || $0.waiting},lines:lines,recent:recent)
+                     count:n, volume:Int(field(row["volumeLevel"])) ?? 5, details:IMSDetails(row), incoming:flag(row["hasIncoming"]) || lines.contains{$0.ringing || $0.waiting},lines:lines,recent:recent)
     }
     public var active: Line? {lines.first{$0.established}}
     public var held: Line? {lines.first{$0.isHeld}}

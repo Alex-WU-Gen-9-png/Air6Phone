@@ -19,20 +19,22 @@ import CoreAudio
             let after=Routes.current()
             guard after.defaultOut==list.defaultOut,after.defaultIn==list.defaultIn else{return 6}
             print("App output binding OK, system defaults preserved")
-            let mix=AVAudioEngine(),player=AVAudioPlayerNode()
+            let mix=AVAudioEngine()
+            let ports=try AudioPorts(inputRate:mic.hertz)
+            let player=ports.output.makeSource()
             let fmt=AVAudioFormat(standardFormatWithSampleRate:Double(speaker.hertz),channels:2)!
             mix.attach(player)
             mix.connect(player,to:mix.mainMixerNode,format:PCM.format)
             try mix.enableManualRenderingMode(.offline,format:fmt,maximumFrameCount:2048)
-            guard let b=PCM.makeBuffer((0..<3200).map{Float(sin(Double($0)*0.0314)*0.2)}) else{return 7}
-            player.scheduleBuffer(b)
-            try mix.start();player.play()
+            ports.output.write((0..<1600).map{Float(sin(Double($0)*0.0314)*0.2)})
+            try mix.start()
             let result=AVAudioPCMBuffer(pcmFormat:fmt,frameCapacity:2048)!
             guard try mix.renderOffline(2048,to:result) == .success else{return 8}
             let block=Array(UnsafeBufferPointer(start:result.floatChannelData![0],count:Int(result.frameLength)))
             guard PCM.level(block)>0.4 else{return 9}
-            player.stop();mix.stop()
-            print("AVAudioEngine: 16k mono to output mix offline OK")
+            mix.stop()
+            guard ports.output.stats.rendered>0 else{return 11}
+            print("AVAudioSourceNode: ring -> 16k -> native mix OK")
             return 0
         } catch {print("Hardware check failed:",(error as NSError).domain,(error as NSError).code); if (error as NSError).domain.contains("MTL") { print(error.localizedDescription) };return 10}
     }

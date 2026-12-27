@@ -77,127 +77,113 @@ final class RouteWatch {
     }
 }
 
-// Audio callbacks never wait for the UI or network. Copy before the tap returns.
-private final class CapturePipe: @unchecked Sendable {
-    private let convert:InputResampler
-    private let q=DispatchQueue(label:"air6.microphone",qos:.userInitiated)
-    private let room=DispatchSemaphore(value:4)
-    private let accept: @Sendable ([Float]?) -> Void
-    init(format:AVAudioFormat, accept:@escaping @Sendable ([Float]?)->Void) throws {
-        convert=try InputResampler(format);self.accept=accept
-    }
-    func push(_ buffer:AVAudioPCMBuffer) {
-        guard buffer.frameLength>0,room.wait(timeout:.now()) == .success else {return}
-        guard let copy=AVAudioPCMBuffer(pcmFormat:buffer.format,frameCapacity:buffer.frameLength) else{room.signal();return}
-        copy.frameLength=buffer.frameLength
-        let src=UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating:buffer.audioBufferList))
-        let dst=UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-        guard src.count==dst.count else{room.signal();return}
-        for i in src.indices {
-            guard let p=src[i].mData,let out=dst[i].mData else{room.signal();return}
-            memcpy(out,p,min(Int(src[i].mDataByteSize),Int(dst[i].mDataByteSize)))
-        }
-        q.async { [self] in
-            defer {room.signal()}
-            do { let samples=try convert.convert(copy);if !samples.isEmpty{accept(samples)} }
-            catch { accept(nil) }
-        }
-    }
-}
-
 @MainActor final class AudioHardware {
-    private var engine=AVAudioEngine()
+    private var engine:AVAudioEngine?
     private var inputEngine:AVAudioEngine?
-    private var inputID:AudioDeviceID?
-    private var outputID:AudioDeviceID?
-    private var player=AVAudioPlayerNode()
-    private var tap=false
-    private var queued=0
-    private var epoch=0
+    private var player:AVAudioPlayerNode?
+    private var activePorts:AudioPorts?
+    private var boundIn:AudioDeviceID?, boundOut:AudioDeviceID?
     private(set) var voiceProcessing=false
     private(set) var inputEnabled=false
-    var gain:Float=0.86 { didSet {player.volume=listening ? gain:0} }
-    var listening=true { didSet { player.volume=listening ? gain:0 } }
-    var running:Bool {engine.isRunning && (inputEngine?.isRunning ?? true)}
-    func stillBound() -> Bool {
-        if let id=outputID,engine.outputNode.auAudioUnit.deviceID != id {return false}
-        if let id=inputID,(inputEngine ?? engine).inputNode.auAudioUnit.deviceID != id {return false}
-        return running
+    var gain:Float=0.86 {didSet{applyGain()}}
+    var listening=true {didSet{applyGain()}}
+    private func applyGain(){
+        let g:Float=listening ? gain:0
+        activePorts?.output.volume(g)
+        player?.volume=g
     }
-    func start(mic:Bool, monitorOnly:Bool, processing:Bool, input:String, output:String, sink:@escaping @Sendable ([Float]?)->Void) throws {
-        stop()
-        let routes=Routes.current()
-        let pickedIn=routes.input(input),pickedOut=routes.output(output)
-        guard (!mic || pickedIn != nil),monitorOnly || pickedOut != nil else{throw PhoneProblem.media}
-        let separate = (mic && !input.isEmpty) || (!monitorOnly && !output.isEmpty)
-        let useProcess = processing && !separate && !monitorOnly
-        inputID = mic && separate ? pickedIn?.device : nil
-        outputID = !monitorOnly && separate ? pickedOut?.device : nil
-        do {try configure(mic:mic,monitorOnly:monitorOnly,processing:useProcess,sink:sink)}
-        catch {
-            stop()
-            guard useProcess && mic else{throw error}
-            do {try configure(mic:mic,monitorOnly:monitorOnly,processing:false,sink:sink)}
-            catch {stop();throw error}
-        }
+    var running:Bool {engine?.isRunning==true && (inputEngine?.isRunning ?? true)}
+    func stillBound() -> Bool {
+        guard let engine, running else{return false}
+        if let id=boundOut,engine.outputNode.auAudioUnit.deviceID != id {return false}
+        if let id=boundIn,(inputEngine ?? engine).inputNode.auAudioUnit.deviceID != id{return false}
+        return true
     }
     static func route(_ node:AVAudioIONode,to id:AudioDeviceID) throws {
         let unit=node.auAudioUnit
-        try unit.setDeviceID(id)
+        if unit.deviceID != id {try unit.setDeviceID(id)}
         guard unit.deviceID==id else{throw PhoneProblem.media}
     }
-    private func configure(mic:Bool,monitorOnly:Bool,processing:Bool,sink:@escaping @Sendable ([Float]?)->Void) throws {
-        engine=AVAudioEngine()
-        player=AVAudioPlayerNode()
-        if mic && processing && !monitorOnly {
-            try engine.inputNode.setVoiceProcessingEnabled(true)
-            voiceProcessing=engine.inputNode.isVoiceProcessingEnabled
+    /// Engine creation and route selection go through the main actor. The network,
+    /// render and capture paths have no dependencies on this actor.
+    func start(mic:Bool, monitorOnly:Bool=false, processing:Bool, input:String, output:String) throws -> AudioPorts {
+        stop()
+        let list=Routes.current()
+        let pickedIn=list.input(input),pickedOut=list.output(output)
+        guard (!mic || pickedIn != nil),monitorOnly || pickedOut != nil else {throw PhoneProblem.media}
+        let manual=(mic && !input.isEmpty) || (!monitorOnly && !output.isEmpty)
+        let vpio=processing && !manual && !monitorOnly && mic
+        let inID=(mic && manual) ? pickedIn?.device:nil
+        let outID=(!monitorOnly && manual) ? pickedOut?.device:nil
+        do {return try graph(mic:mic,monitorOnly:monitorOnly,processing:vpio,inputID:inID,outputID:outID)}
+        catch {
+            stop()
+            guard vpio else{throw error}
+            do {return try graph(mic:mic,monitorOnly:monitorOnly,processing:false,inputID:nil,outputID:nil)}
+            catch {stop();throw error}
+        }
+    }
+    private func graph(mic:Bool,monitorOnly:Bool,processing:Bool,inputID:AudioDeviceID?,outputID:AudioDeviceID?) throws -> AudioPorts {
+        let playback=AVAudioEngine()
+        engine=playback
+        boundIn=inputID;boundOut=outputID
+        if let id=outputID {try Self.route(playback.outputNode,to:id)}
+        if processing {
+            try playback.inputNode.setVoiceProcessingEnabled(true)
+            voiceProcessing=playback.inputNode.isVoiceProcessingEnabled
         }
         if !monitorOnly {
-            if let id=outputID {try Self.route(engine.outputNode,to:id)}
-            let out=engine.outputNode.outputFormat(forBus:0)
-            guard out.sampleRate>0 && out.channelCount>0 else{throw PhoneProblem.media}
-            engine.attach(player)
-            engine.connect(player,to:engine.mainMixerNode,format:PCM.format)
-            player.volume=listening ? gain:0
+            let out=playback.outputNode.outputFormat(forBus:0)
+            guard out.sampleRate>0,out.channelCount>0 else{throw PhoneProblem.media}
         }
+        if inputID != nil && !monitorOnly {inputEngine=AVAudioEngine()}
+        let capture=inputEngine ?? playback
+        var sourceFormat:AVAudioFormat?
         if mic {
-            if inputID != nil && !monitorOnly { inputEngine=AVAudioEngine() }
-            let node=(inputEngine ?? engine).inputNode
+            let node=capture.inputNode
             if let id=inputID {try Self.route(node,to:id)}
-            let format=node.outputFormat(forBus:0)
-            guard format.sampleRate>0,format.channelCount>0 else {throw PhoneProblem.media}
-            let pipe=try CapturePipe(format:format,accept:sink)
-            node.installTap(onBus:0,bufferSize:AVAudioFrameCount(max(256,format.sampleRate*0.02)),format:nil) { b,_ in pipe.push(b) }
-            tap=true
+            let fmt=node.outputFormat(forBus:0)
+            guard fmt.sampleRate.isFinite,fmt.sampleRate>=8000,fmt.sampleRate<=384000,
+                  fmt.channelCount>0,fmt.commonFormat == .pcmFormatFloat32 else {throw PhoneProblem.media}
+            sourceFormat=fmt
         }
-        engine.prepare();try engine.start()
+        let ports=try AudioPorts(inputRate:sourceFormat.map{Int($0.sampleRate.rounded())})
+        activePorts=ports;applyGain()
+        if !monitorOnly {
+            let source=ports.output.makeSource()
+            playback.attach(source)
+            playback.connect(source,to:playback.mainMixerNode,format:PCM.format)
+        }
+        if let sourceFormat,let entry=ports.input {
+            let sink=entry.makeSink()
+            capture.attach(sink)
+            capture.connect(capture.inputNode,to:sink,format:sourceFormat)
+        }
+        playback.prepare();try playback.start()
         if let inputEngine {inputEngine.prepare();try inputEngine.start()}
-        if let id=outputID,engine.outputNode.auAudioUnit.deviceID != id {throw PhoneProblem.media}
-        if let id=inputID,(inputEngine ?? engine).inputNode.auAudioUnit.deviceID != id {throw PhoneProblem.media}
-        if !monitorOnly {player.play()}
+        guard stillBound() else{throw PhoneProblem.media}
         inputEnabled=mic
+        return ports
     }
-    @discardableResult func play(_ samples:[Float])->Bool {
-        guard engine.isRunning,player.isPlaying, queued<15,let buffer=PCM.makeBuffer(samples) else{return false}
-        queued += 1
-        let stamp=epoch
-        player.scheduleBuffer(buffer,completionCallbackType:.dataPlayedBack){[weak self] _ in
-            Task { @MainActor in
-                guard let self, self.epoch==stamp else{return}
-                self.queued=max(0,self.queued-1)
-            }
-        }
-        return true
+    func tone(_ samples:[Float],output:String) throws {
+        stop()
+        guard let selected=Routes.current().output(output),let b=PCM.makeBuffer(samples) else{throw PhoneProblem.media}
+        let e=AVAudioEngine()
+        engine=e
+        if !output.isEmpty {boundOut=selected.device;try Self.route(e.outputNode,to:selected.device)}
+        let p=AVAudioPlayerNode()
+        player=p;e.attach(p);e.connect(p,to:e.mainMixerNode,format:PCM.format)
+        applyGain();e.prepare();try e.start()
+        guard stillBound() else {throw PhoneProblem.media}
+        p.scheduleBuffer(b);p.play()
     }
     func stop() {
-        epoch += 1
-        if tap {(inputEngine ?? engine).inputNode.removeTap(onBus:0);tap=false}
-        if let inputEngine {inputEngine.stop();self.inputEngine=nil}
-        inputID=nil;outputID=nil
-        if player.isPlaying {player.stop()}
-        if engine.isRunning {engine.stop()}
-        if voiceProcessing {try? engine.inputNode.setVoiceProcessingEnabled(false)}
-        queued=0;voiceProcessing=false;inputEnabled=false
+        activePorts?.silence()
+        if let player,player.isPlaying{player.stop()}
+        if let inputEngine,inputEngine.isRunning {inputEngine.stop()}
+        if let engine,engine.isRunning {engine.stop()}
+        if voiceProcessing {try? engine?.inputNode.setVoiceProcessingEnabled(false)}
+        activePorts=nil;engine=nil;inputEngine=nil;player=nil
+        boundIn=nil;boundOut=nil;voiceProcessing=false;inputEnabled=false
     }
 }

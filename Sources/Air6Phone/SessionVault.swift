@@ -5,10 +5,12 @@ import Air6Kit
 /// The only persistent credential is a user-selected AirOS session, not the password.
 struct SessionVault {
     let device:Device
+    static let original=Bundle.main.url(forResource:"Device",withExtension:"plist").flatMap{try? Device.load($0)}
+    var account:String { device==Self.original ? device.certificateSHA256 : device.identity }
     private var query:[String:Any] {
         [kSecClass as String:kSecClassGenericPassword,
          kSecAttrService as String:"local.koala.air6phone.session.v1",
-         kSecAttrAccount as String:device.certificateSHA256,
+         kSecAttrAccount as String:account,
          kSecAttrSynchronizable as String:kCFBooleanFalse as Any]
     }
     func get() -> String? {

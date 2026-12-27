@@ -18,20 +18,21 @@ struct RingBanner:View {
 
 @MainActor final class AppHost:NSObject,NSApplicationDelegate,NSWindowDelegate {
     let phone=Phone()
+    let alerts=IncomingAlerts()
     private var window:NSWindow!
     private var panel:NSPanel?
     private var item:NSStatusItem?
     private let helpTitle="Air6 电话"
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
-        menu()
+        menu();alerts.setup(phone)
         let root=Dashboard(phone:phone)
         let view=NSHostingView(rootView:root)
-        let win=NSWindow(contentRect:NSRect(x:0,y:0,width:818,height:646),styleMask:[.titled,.resizable,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
+        let win=NSWindow(contentRect:NSRect(x:0,y:0,width:854,height:684),styleMask:[.titled,.resizable,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
         window=win;win.isReleasedWhenClosed=false;win.delegate=self
         win.title=helpTitle;win.titlebarAppearsTransparent=true;win.titleVisibility = .hidden
         win.isMovableByWindowBackground=true
-        win.contentView=view;win.contentMinSize=NSSize(width:735,height:604)
+        win.contentView=view;win.contentMinSize=NSSize(width:780,height:648)
         win.center()
         if !CommandLine.arguments.contains("--preview") {win.setFrameAutosaveName("Air6PhonePrimary")}
         let bar=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
@@ -52,6 +53,7 @@ struct RingBanner:View {
         item?.button?.toolTip=phone.demo ? "Air6 电话 · 模拟模式":(phone.onCall ? phone.phase:(phone.loggedIn && !phone.offline ? "Air6 已连接":"Air6 未连接"))
     }
     func ring(_ active:Bool) {
+        alerts.changed(active)
         panel?.orderOut(nil);panel=nil
         guard active,let screen=window.screen ?? NSScreen.main, !(NSApp.isActive && window.isVisible && !window.isMiniaturized) else{return}
         let p=NSPanel(contentRect:NSRect(x:0,y:0,width:370,height:112),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
@@ -84,12 +86,14 @@ struct RingBanner:View {
             a.addButton(withTitle:"返回通话");a.addButton(withTitle:"仍然退出")
             if a.runModal() == .alertFirstButtonReturn {open();return .terminateCancel}
         }
-        phone.stopForExit()
+        alerts.endPreview();alerts.clearActual();phone.stopForExit()
         if let item {NSStatusBar.system.removeStatusItem(item)}
         return .terminateNow
     }
     @objc func showSound(){open();if phone.onCall {phone.showSound=true}else{phone.screen = .sound}}
-    @objc func simulation(){open();if !phone.loggedIn {phone.preview()};if phone.demo{phone.simulateRing()}}
+    @objc func simulation(){alerts.preview()}
+    @objc func messages(){open();if !phone.onCall{phone.screen = .sms}}
+    @objc func cellular(){open();if !phone.onCall{phone.screen = .ims}}
     @objc func dialPad(){open();if !phone.onCall {phone.screen = .pad}}
     @objc func recent(){open();if !phone.onCall {phone.screen = .recents}}
     func menu() {
@@ -119,6 +123,10 @@ struct RingBanner:View {
         add(display,"拨号键盘",#selector(dialPad),"1",self)
         add(display,"最近通话",#selector(recent),"2",self)
         add(display,"声音与设备",#selector(showSound),"3",self)
+        add(display,"短信",#selector(messages),"4",self)
+        add(display,"IMS 与网络",#selector(cellular),"5",self)
+        display.addItem(.separator())
+        add(display,"模拟来电通知",#selector(simulation),"",self)
         let w=submenu("窗口")
         add(w,"打开主窗口",#selector(open),"0",self)
         add(w,"最小化",#selector(NSWindow.performMiniaturize(_:)),"m")

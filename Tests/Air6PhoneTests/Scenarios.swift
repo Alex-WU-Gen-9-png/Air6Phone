@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import Air6Kit
 @testable import Air6Phone
@@ -47,4 +48,33 @@ import Air6Kit
         #expect(p.state.idle && p.state.recent.count == 5)
         p.disconnect()
     }
+}
+
+@Test @MainActor func testIsolatedProfilesAndSMS() async throws {
+    let key="Air6Phone-tests-"+UUID().uuidString
+    let prefs=UserDefaults(suiteName:key)!
+    defer {prefs.removePersistentDomain(forName:key)}
+    let pin=String(repeating:"a",count:64)
+    let a=try Device(address:"192.168.1.1",certificateSHA256:pin)
+    let b=try Device(address:"192.168.2.1",certificateSHA256:pin)
+    let phone=Phone(store:prefs,bundled:a)
+    let other=DeviceProfile(name:"Test peer",device:b)
+    phone.saveProfile(other,activate:false)
+    phone.number="5550199";phone.smsBody="private";phone.smsTarget="5550133"
+    phone.switchTo(other)
+    #expect(phone.number.isEmpty && phone.smsBody.isEmpty && phone.smsTarget.isEmpty)
+    #expect(phone.profile==b && phone.activeName=="Test peer" && !phone.loggedIn)
+    let restored=Phone(store:prefs,bundled:a)
+    #expect(restored.profile==b && restored.profiles.count==2)
+    phone.preview()
+    await phone.syncMessages()
+    #expect(phone.mailbox.count==2)
+    let draft=try #require(SMSDraft(to:"5550133",body:"hello"))
+    await phone.smsAction(.send(draft))
+    #expect(phone.mailbox.count==3 && phone.mailbox.first?.sent==true)
+    phone.simulateRing()
+    phone.switchTo(DeviceProfile(name:"Air6",device:a))
+    #expect(phone.profile==b)
+    phone.disconnect()
+    #expect(phone.mailbox.isEmpty && phone.state.idle && phone.smsTarget.isEmpty)
 }

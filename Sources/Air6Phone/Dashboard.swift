@@ -11,9 +11,9 @@ struct Rail:View {
                     .resizable().interpolation(.high).frame(width:48,height:48)
                 VStack(alignment:.leading,spacing:2){
                     Text("Air6 电话").font(.system(size:19,weight:.bold,design:.rounded))
-                    Text("Air Terminal 6").font(.system(size:11,weight:.medium)).foregroundStyle(.secondary)
+                    Text(phone.loggedIn ? phone.activeName:"AirOS").font(.system(size:11,weight:.medium)).foregroundStyle(.secondary)
                 }
-            }.padding(.leading,4).padding(.bottom,28)
+            }.padding(.leading,4).padding(.bottom,19)
             ForEach(Screen.allCases){screen in
                 let chosen=phone.screen==screen && !phone.onCall
                 Button {
@@ -26,13 +26,16 @@ struct Rail:View {
                             .foregroundStyle(chosen ? Color.ocean : .secondary)
                         Text(screen.rawValue).font(.system(size:14,weight:chosen ? .semibold:.regular))
                         Spacer()
+                        if screen == .sms,let n=phone.radio?.unread,n>0,!phone.demo {
+                            Text(String(n)).font(.caption.bold()).foregroundStyle(.white).padding(.horizontal,6).padding(.vertical,1).background(Color.ocean,in:Capsule())
+                        }
                     }.padding(.horizontal,13).frame(height:40)
                         .background(chosen ? Color.ocean.opacity(scheme == .dark ? 0.2:0.115):Color.clear,in:RoundedRectangle(cornerRadius:12))
                         .contentShape(Rectangle())
                 }.buttonStyle(PressStyle(round:false)).padding(.bottom,4)
                 .disabled(phone.onCall && screen != .sound)
                 .opacity(phone.onCall && screen != .sound ? 0.46:1)
-                .keyboardShortcut(screen == .pad ? "1":screen == .recents ? "2":"3",modifiers:.command)
+                .keyboardShortcut(screen.shortcut,modifiers:.command)
             }
             if phone.onCall {
                 Label(phone.phase,systemImage:"phone.fill").foregroundStyle(.green)
@@ -49,29 +52,30 @@ struct Rail:View {
                 }.padding(.horizontal,9).padding(.bottom,14)
             }
             Divider().padding(.horizontal,8).padding(.bottom,15)
-            HStack(spacing:10){
-                Image(systemName:"antenna.radiowaves.left.and.right").font(.system(size:19,weight:.medium))
-                    .foregroundStyle(phone.loggedIn && !phone.offline ? Color.ocean:Color.secondary)
-                    .frame(width:35,height:35).background(.primary.opacity(0.055),in:Circle())
-                VStack(alignment:.leading,spacing:4){
-                    Text(phone.demo ? "演示线路":"SoftBank Air6").font(.system(size:13,weight:.semibold))
-                    SmallStatus(text:phone.offline ? "重新连接中":(phone.loggedIn ? (phone.state.ims ? "IMS 已注册":"IMS 未注册"):"未连接"),
-                                color:phone.offline ? .orange:(phone.loggedIn ? (phone.state.ims ? .green:.orange):.secondary))
-                }
-                Spacer(minLength:0)
-            }.padding(.horizontal,8)
-            Text(phone.demo ? "离线演示":phone.profileLabel).font(.system(size:11,design:.monospaced)).foregroundStyle(.tertiary)
-                .padding(.leading,54).padding(.top,6)
+            if phone.loggedIn && !phone.demo {
+                VStack(alignment:.leading,spacing:6){
+                    if let carrier=phone.radio?.carrier {
+                        HStack(spacing:7){
+                            Image(systemName:"simcard.fill").foregroundStyle(Color.ocean)
+                            Text(carrier).lineLimit(1).font(.system(size:13,weight:.semibold))
+                            Spacer()
+                            if let n=phone.radio?.network{Text(n).font(.caption).foregroundStyle(.secondary).lineLimit(1)}
+                        }
+                    }
+                    SmallStatus(text:phone.offline ? "重新连接中":phone.imsStatus,color:phone.offline ? .orange : (phone.state.details.registered==true ? .green:.orange))
+                }.padding(.horizontal,10).padding(.bottom,8)
+            }
+            DeviceMenu(phone:phone)
             if phone.loggedIn && !phone.demo {
                 Button("登录与续期",systemImage:"key.fill"){phone.renewingError="";phone.renewSheet=true}
                     .buttonStyle(.plain).font(.system(size:13)).foregroundStyle(.secondary)
-                    .padding(.leading,13).padding(.top,18).disabled(phone.onCall || phone.busy)
+                    .padding(.leading,13).padding(.top,18).disabled(phone.onCall || phone.busy || phone.serviceBusy)
             }
             if phone.loggedIn {
                 Button(phone.demo ? "退出模拟":"断开连接",systemImage:"rectangle.portrait.and.arrow.right") {
                     if phone.demo { phone.disconnect() } else {phone.showDisconnect=true}
                 }.buttonStyle(.plain).font(.system(size:13)).foregroundStyle(.secondary).padding(.leading,13).padding(.top,15)
-                    .disabled((phone.onCall && !phone.demo) || phone.busy)
+                    .disabled((phone.onCall && !phone.demo) || phone.busy || phone.serviceBusy)
             }
         }.padding(.horizontal,15).padding(.top,54).padding(.bottom,25).frame(width:218)
         .background(.ultraThinMaterial)
@@ -95,9 +99,9 @@ struct PairView:View {
             }else {
                 Signal().frame(width:344,height:118)
             }
-            Text(phone.screen == .recents ? "查看最近通话":"连接你的 Air6")
+            Text(phone.screen == .pad ? "连接 "+phone.activeName:phone.screen.rawValue)
                 .font(.system(size:30,weight:.bold,design:.rounded)).padding(.top,12)
-            Text(phone.screen == .recents ? "登录后查看设备上的通话记录":"在 Mac 上接听和拨打 SIM 卡电话")
+            Text(phone.screen == .pad ? "在 Mac 上接听和拨打 SIM 卡电话":"请先登录 "+phone.activeName)
                 .font(.system(size:15)).foregroundStyle(.secondary).padding(.top,9)
             HStack(spacing:10) {
                 Image(systemName:"lock.fill").font(.system(size:14)).foregroundStyle(.secondary)
@@ -114,7 +118,7 @@ struct PairView:View {
             Button(action:login){
                 HStack(spacing:9){
                     if phone.joining {ProgressView().controlSize(.small)}
-                    Text(phone.joining ? phone.connectStage:"连接 Air6").font(.system(size:15,weight:.semibold))
+                    Text(phone.joining ? phone.connectStage:"连接设备").font(.system(size:15,weight:.semibold))
                 }.frame(width:316,height:46).foregroundStyle(.white)
                 .background(LinearGradient(colors:[Color(red:0.02,green:0.67,blue:0.57),Color(red:0.01,green:0.55,blue:0.62)],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:14))
             }.buttonStyle(PressStyle(round:false)).padding(.top,12).disabled(phone.joining || phone.profile==nil)
@@ -221,31 +225,34 @@ struct Dashboard:View {
                     }
                     if phone.onCall { Talking(phone:phone,voice:phone.voice) }
                     else if phone.screen == .sound {SoundView(phone:phone,voice:phone.voice)}
-                    else if !phone.loggedIn {PairView(phone:phone)}
+                    else if !phone.loggedIn {PairView(phone:phone).id(phone.profile?.identity)}
+                    else if phone.screen == .sms {MessagesScreen(phone:phone).id(phone.profile?.identity)}
+                    else if phone.screen == .ims {NetworkPage(phone:phone).id(phone.profile?.identity)}
                     else if phone.screen == .recents {HistoryView(phone:phone)}
                     else {
                         VStack(spacing:9){
                             HStack(spacing:7){
                                 Image(systemName:"simcard.fill").foregroundStyle(phone.demo ? .orange:Color.ocean)
-                                Text(phone.demo ? "模拟通话":"Air6  ·  SIM").font(.system(size:13,weight:.semibold))
+                                Text(phone.demo ? "模拟通话":phone.simName + (phone.radio?.network.map{" · "+$0} ?? "")).font(.system(size:13,weight:.semibold))
                             }.padding(.horizontal,12).padding(.vertical,6).background(.primary.opacity(0.05),in:Capsule())
                             DialForm(raw:$phone.number,onCall:{
                                 if phone.number.isEmpty {
                                     if let last=phone.state.recent.first(where:{!$0.incoming}) {phone.number=last.number}
                                     else{phone.showError("请输入电话号码。")}
                                 }else{phone.request(.dial(phone.number))}
-                            },enabled:phone.canAct)
+                            },enabled:phone.canAct && !phone.serviceBusy)
                         }.padding(.bottom,6)
                     }
                 }.padding(.top,16)
             }.frame(minWidth:510,maxWidth:.infinity,maxHeight:.infinity)
-        }.ignoresSafeArea(.container,edges:.top).frame(minWidth:735,minHeight:604)
+        }.ignoresSafeArea(.container,edges:.top).frame(minWidth:780,minHeight:648)
         .tint(Color.ocean)
         .background(Color.clear)
         .alert(phone.confirming?.dialogTitle ?? "",isPresented:Binding(get:{phone.confirming != nil},set:{if !$0{phone.confirming=nil}}),presenting:phone.confirming){action in
             Button("取消",role:.cancel){}
             Button(action.buttonLabel,role:action == .endAll ? .destructive:nil){Task{await phone.perform(action)}}
         }message:{action in Text(action.detailText)}
+        .sheet(isPresented:$phone.manageDevices){DevicesView(phone:phone)}
         .sheet(isPresented:$phone.renewSheet){RenewView(phone:phone)}
         .alert("断开 Air6？",isPresented:$phone.showDisconnect){
             Button("取消",role:.cancel){}
@@ -275,4 +282,8 @@ struct RenewView:View {
             }.controlSize(.large)
         }.padding(26).frame(width:410).disabled(phone.busy).interactiveDismissDisabled(phone.busy)
     }
+}
+
+extension Screen {
+    var shortcut:KeyEquivalent {switch self {case .pad:return "1";case .recents:return "2";case .sound:return "3";case .sms:return "4";case .ims:return "5"}}
 }

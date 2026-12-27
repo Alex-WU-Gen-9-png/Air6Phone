@@ -78,7 +78,15 @@ struct StreamReadout:View {
                 Spacer()
                 Text(String(format:"%.1f 秒",Double(v.received)/PCM.rate)).monospacedDigit()
             }
-            if v.lost>0 {Text("播放队列跳过 \(v.lost) 帧").foregroundStyle(.orange)}
+            let m=v.health
+            HStack{Text("自适应 PCM").foregroundStyle(.secondary);Spacer()
+                Text(m.rxTargetMS>40 || m.txBatchMS>40 ? "抗抖动":"低延迟").foregroundStyle(Color.ocean)
+            }
+            HStack{Text("上行分包 / 确认耗时");Spacer();Text("\(m.txBatchMS) / \(m.rttMS) ms")}
+            HStack{Text("本机上行 / 播放缓存");Spacer();Text("\(m.txQueueMS) / \(m.rxQueueMS) ms")}
+            HStack{Text("缺帧 / 下行重连 / 设备恢复");Spacer();Text("\(m.starved) / \(m.rxRestarts) / \(m.routeRestarts)")}
+            if m.upDiscarded>0 {Text("上行过期音频 \(m.upDiscarded/16) ms").foregroundStyle(.orange)}
+            if v.lost>0 {Text("下行跳过约 \(v.lost) 帧").foregroundStyle(.orange)}
         }.font(.system(size:12))
     }
 }
@@ -119,15 +127,31 @@ struct SoundView:View {
                     }
                 }.settingsPanel()
                 VStack(alignment:.leading,spacing:10){
+                    HStack{
+                        Label("来电通知",systemImage:"bell.badge.fill").font(.headline)
+                        Spacer()
+                        Button("模拟来电通知"){phone.simulateNotification?()}.controlSize(.regular)
+                    }
+                    Toggle("使用 macOS 通知中心",isOn:Binding(get:{phone.systemRingEnabled},set:{phone.toggleAlerts?($0)}))
+                    if !phone.notificationStatus.isEmpty{Text(phone.notificationStatus).font(.caption).foregroundStyle(.secondary)}
                     Toggle("来电时播放系统提示音",isOn:$phone.ringSound)
                     Toggle("浮动来电提醒隐藏号码",isOn:$phone.hideNumber)
                     Text("关闭窗口后，保持 App 运行即可在菜单栏接听来电。")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 }.toggleStyle(.switch).controlSize(.small).frame(maxWidth:.infinity,alignment:.leading).settingsPanel()
+                if voice.health.finished && !phone.demo {
+                    VStack(alignment:.leading,spacing:12){
+                        Label("上次通话的本机统计",systemImage:"waveform.path.ecg").font(.headline)
+                        StreamReadout(v:voice)
+                        Text("上行最大确认间隔 \(voice.health.txGapMS) ms · 下行最大到包间隔 \(voice.health.rxGapMS) ms")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text("确认耗时仅代表本机到设备的请求，不代表对方听到声音的时间。").font(.caption).foregroundStyle(.secondary)
+                    }.settingsPanel()
+                }
                 HStack{
                     Text(Signal.accelerated ? "Metal 波形":"原生二维波形")
                     Spacer()
-                    Text("16 kHz · 16 bit · 单声道")
+                    Text("自适应 PCM · \(Int(PCM.rate/1000)) kHz · 16 bit · 单声道")
                 }.font(.caption).foregroundStyle(.secondary)
             }.padding(.horizontal,34).padding(.vertical,22).frame(maxWidth:630)
             .frame(maxWidth:.infinity)
@@ -139,7 +163,7 @@ struct AudioPopup:View {
     @ObservedObject var phone:Phone
     @ObservedObject var voice:Voice
     var body:some View {
-        VStack(alignment:.leading,spacing:14) {
+        VStack(alignment:.leading,spacing:11) {
             Text("通话音频").font(.title3.bold())
             AudioOptions(v:voice,compact:true)
             if !phone.demo { StreamReadout(v:voice) }

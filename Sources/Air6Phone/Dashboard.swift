@@ -11,7 +11,7 @@ struct Rail:View {
                     .resizable().interpolation(.high).frame(width:48,height:48)
                 VStack(alignment:.leading,spacing:2){
                     Text("Air6 电话").font(.system(size:19,weight:.bold,design:.rounded))
-                    Text(phone.loggedIn ? phone.activeName:"AirOS").font(.system(size:11,weight:.medium)).foregroundStyle(.secondary)
+                    Text((phone.loggedIn ? phone.activeName:"AirOS")+" · "+(Bundle.main.infoDictionary?["Air6Channel"] as? String ?? "Beta")).lineLimit(1).font(.system(size:11,weight:.medium)).foregroundStyle(.secondary)
                 }
             }.padding(.leading,4).padding(.bottom,19)
             ForEach(Screen.allCases){screen in

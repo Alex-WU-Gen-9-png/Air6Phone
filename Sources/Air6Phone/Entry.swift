@@ -22,7 +22,7 @@ struct RingBanner:View {
     private var window:NSWindow!
     private var panel:NSPanel?
     private var item:NSStatusItem?
-    private let helpTitle="Air6 电话"
+    private let helpTitle="Air6 电话 Beta"
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         menu();alerts.setup(phone)

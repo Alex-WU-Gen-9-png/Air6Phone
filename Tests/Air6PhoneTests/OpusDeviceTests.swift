@@ -16,15 +16,10 @@ struct OpusDeviceTests {
         try #require(digest.count==64 && digest.utf8.allSatisfy{(48...57).contains($0)||(97...102).contains($0)})
         let pairing=try #require(ProcessInfo.processInfo.environment["A6_LOOP_DEVICE"])
         let device=try Device.load(URL(fileURLWithPath:pairing))
-        let home=FileManager.default.homeDirectoryForCurrentUser
-        let key=home.appendingPathComponent(".ssh/air6phone_trial")
-        let pin=home.appendingPathComponent("Library/Application Support/Air6Phone/Trial/known_hosts")
+        let access=try #require(OpusAccess.load(URL(fileURLWithPath:pairing)))
         let path="/tmp/koala-a6-"+String(digest.prefix(16))+"/air6opus"
         let cmd="test ! -e /var/run/air6_voice_active.flag && test -f \(path) && test ! -L \(path) && test \"$(sha256sum \(path) | cut -d' ' -f1)\" = '\(digest)' && exec \(path) --loop"
-        let options=["BatchMode=yes","PasswordAuthentication=no","PreferredAuthentications=publickey","IdentitiesOnly=yes","IdentityAgent=none","ControlPath=none","StrictHostKeyChecking=yes","UpdateHostKeys=no","ClearAllForwardings=yes","HostKeyAlgorithms=ssh-ed25519","ConnectionAttempts=1","UserKnownHostsFile="+pin.path,"GlobalKnownHostsFile=/dev/null","ConnectTimeout=2","ServerAliveInterval=2","ServerAliveCountMax=1","LogLevel=ERROR"]
-        let p=Process()
-        p.executableURL=URL(fileURLWithPath:"/usr/bin/ssh")
-        p.arguments=["-F","/dev/null","-T"]+options.flatMap{["-o",$0]}+["-i",key.path,"root@"+device.address,cmd]
+        let p=access.process(device:device,command:cmd)
         let q=DispatchQueue(label:"opus.synthetic.traffic",qos:.userInteractive)
         let link=OpusLink(AirConnection(device),codec:try #require(OpusCodec()),process:p)
         let count=Stats()

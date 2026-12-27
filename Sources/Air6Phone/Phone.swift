@@ -370,7 +370,7 @@ enum Screen:String,CaseIterable,Identifiable {
             return
         }
         let outgoing = state.single && state.active?.direction=="MO" ? state.active?.number:nil
-        voice.begin(api,token:session,outgoing:outgoing)
+        voice.begin(api,token:session,outgoing:outgoing,lineID:state.active?.id)
     }
     func takeAudio() async {
         guard canAct,!demo, let api, state.complete,state.active != nil else{return}

@@ -166,10 +166,12 @@ extension URLSessionTask: StreamControl {}
 
 /// Data and completion callbacks are serialized on the supplied non-UI dispatch queue.
 public extension VoiceTransport {
+    var validatingFallback:Bool {false}
     var opus:Bool {false}
     var uploadReady:Bool {true}
 }
 public protocol VoiceTransport: AnyObject,Sendable {
+    var validatingFallback:Bool {get}
     var opus:Bool {get}
     var uploadReady:Bool {get}
     func download(token:String,queue:DispatchQueue,block:@escaping @Sendable (Data)->Void,

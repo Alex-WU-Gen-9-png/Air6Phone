@@ -9,7 +9,7 @@ struct SessionVault {
     var account:String { device==Self.original ? device.certificateSHA256 : device.identity }
     private var query:[String:Any] {
         [kSecClass as String:kSecClassGenericPassword,
-         kSecAttrService as String:"local.koala.air6phone.session.v1",
+         kSecAttrService as String:"local.koala.air6phone.beta.session.v1",
          kSecAttrAccount as String:account,
          kSecAttrSynchronizable as String:kCFBooleanFalse as Any]
     }

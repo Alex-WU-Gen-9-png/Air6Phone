@@ -49,18 +49,11 @@ struct AudioOptions:View {
                 Image(systemName:"speaker.wave.3.fill").foregroundStyle(.secondary)
             }
             Divider()
-            Toggle("Apple 语音处理",isOn:Binding(get:{v.selectedProcessing},set:{v.choose(process:$0)}))
-                .toggleStyle(.switch).controlSize(.small).disabled(v.bluetooth || !v.input.isEmpty || !v.output.isEmpty)
+            Toggle("优先使用 Apple 语音处理",isOn:Binding(get:{v.useVoiceProcessing},set:{v.choose(process:$0)}))
+                .toggleStyle(.switch).controlSize(.small)
                 .frame(maxWidth:.infinity,alignment:.leading)
-            if v.bluetooth {
-                InfoLabel(label:"已识别蓝牙音频。先接入麦克风，再按协商后的采样率开启播放。",icon:"headphones")
-            } else if !v.input.isEmpty || !v.output.isEmpty {
-                InfoLabel(label:"当前使用独立路由，建议戴耳机。将两项设为系统默认可启用回声消除。",icon:"headphones")
-            } else if v.live && !v.simulation {
-                InfoLabel(label:v.processing ? "正在使用系统回声消除。" : "当前未启用回声消除。",icon:"waveform")
-            } else if !compact {
-                InfoLabel(label:"通话中优先启用系统回声消除。设备选择只影响 Air6 电话。",icon:"waveform")
-            }
+                .help("开启后尝试使用原生双向语音处理。无法绑定所选耳机时，保留原设备并使用直通音频。")
+            InfoLabel(label:v.processingDescription,icon:v.bluetooth ? "headphones":"waveform")
         }
         .onAppear {v.refresh()}
     }

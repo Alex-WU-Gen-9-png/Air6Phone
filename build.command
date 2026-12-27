@@ -20,7 +20,7 @@ if [[ -n "${LOCAL_BUILD_NO_NESTED_SANDBOX:-}" ]]; then swiftArgs+=(--disable-san
 /usr/bin/xcrun swift build "${swiftArgs[@]}" --configuration "$profile"
 bin=$(/usr/bin/xcrun swift build "${swiftArgs[@]}" --configuration "$profile" --show-bin-path)/Air6Phone
 test -x "$bin"
-app="$PWD/Artifacts/${profile}/Air6 Phone.app"
+app="$PWD/Artifacts/${profile}/Air6 Phone Beta.app"
 if [[ -L "$app" || -L "$app/Contents" || -L "$app/Contents/MacOS" || -L "$app/Contents/Resources" ]];then exit 1;fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 /usr/bin/install -m 700 "$bin" "$app/Contents/MacOS/Air6Phone"

@@ -19,13 +19,22 @@ import SwiftUI
     @Published private(set) var duplexCheck=false
     @Published private(set) var micEnabled=false
     @Published private(set) var processing=false
+    @Published private(set) var automaticGain=false
+    var processingDescription:String {
+        if simulation {return "模拟通话不打开麦克风。"}
+        if !useVoiceProcessing {return "已关闭系统语音处理。"}
+        if !(live || duplexCheck) {return "优先使用 Apple 回声消除、降噪和自动增益。耳机切换模式时会重新核对设备。"}
+        if !micEnabled {return "未启用麦克风。"}
+        if !processing {return "当前设备使用直通音频，未启用系统语音处理。可将所选耳机同时设为系统输入和输出后重试。"}
+        return automaticGain ? "Apple 语音处理已开启 · 自动增益已开启" : "Apple 语音处理已开启 · 自动增益未开启"
+    }
     @Published private(set) var error=""
     @Published private(set) var report=""
     @Published private(set) var suspended=false
     @Published var muted=false {didSet {pipe?.mute(muted);if muted {levelIn=0}}}
     @Published var deafened=false {didSet{hw.listening = !deafened}}
     @Published var loudness:Float=0.86 {didSet{hw.gain=loudness}}
-    @Published private(set) var useVoiceProcessing=true
+    @Published private(set) var useVoiceProcessing=UserDefaults.standard.object(forKey:"voiceProcessingPreferred") as? Bool ?? true
     private let hw=AudioHardware()
     private var pipe:MediaPipe?
     private var ports:AudioPorts?
@@ -51,7 +60,7 @@ import SwiftUI
     var anyActive:Bool {live || activeTest}
     var permission:AVAuthorizationStatus {AVCaptureDevice.authorizationStatus(for:.audio)}
     var bluetooth:Bool {chosenInput?.bluetooth==true || chosenOutput?.bluetooth==true}
-    var selectedProcessing:Bool {input.isEmpty && output.isEmpty && useVoiceProcessing && !bluetooth}
+    var selectedProcessing:Bool {useVoiceProcessing && canStart}
     init() {
         listener=RouteWatch { [weak self] in Task{@MainActor in self?.refresh()} }
         hw.formatChanged={ [weak self] in self?.refresh() }
@@ -105,7 +114,7 @@ import SwiftUI
         if restart {interruptHardware()}
         if let newIn {input=newIn;UserDefaults.standard.set(newIn,forKey:"inputChoice")}
         if let newOut {output=newOut;UserDefaults.standard.set(newOut,forKey:"outputChoice")}
-        if let process {useVoiceProcessing=process}
+        if let process {useVoiceProcessing=process;UserDefaults.standard.set(process,forKey:"voiceProcessingPreferred")}
         routes=Routes.current();report="";error=""
         if restart {recovering=false;routeFailureStreak=0;recoveryAttempt=0;openGraph(new:awaitingStart)}
     }
@@ -120,7 +129,7 @@ import SwiftUI
         ports?.silence()
         if !awaitingStart {pipe?.interrupt()}
         hw.stop();ports=nil
-        suspended=true;live=false;micEnabled=false;processing=false
+        suspended=true;live=false;micEnabled=false;processing=false;automaticGain=false
         levelIn=0;levelOut=0
     }
     func pause(_ why:String) {
@@ -132,14 +141,14 @@ import SwiftUI
         pipe=nil
         monitoring?.cancel();monitoring=nil
         hw.stop();ports=nil
-        suspended=connection != nil;live=false;micEnabled=false;processing=false
+        suspended=connection != nil;live=false;micEnabled=false;processing=false;automaticGain=false
         levelIn=0;levelOut=0;error=why
     }
     func cancelTest() {
         guard activeTest else{return}
         graphGeneration+=1;testTask?.cancel();testTask=nil
         ports?.silence();ports=nil;hw.stop()
-        testing=false;testOutput=false;duplexCheck=false;micEnabled=false
+        testing=false;testOutput=false;duplexCheck=false;micEnabled=false;processing=false;automaticGain=false
         inputAtStart=nil;outputAtStart=nil
         levelIn=0;levelOut=0
     }
@@ -196,7 +205,7 @@ import SwiftUI
                   let buffer=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:AVAudioFrameCount(capture.rate/10))
             else{throw PhoneProblem.media}
             let resampler=try InputResampler(format)
-            ports=p;duplexCheck=true;micEnabled=true
+            ports=p;duplexCheck=true;micEnabled=true;processing=hw.voiceProcessing;automaticGain=hw.automaticGain
             testTask=Task{ [weak self] in
                 var micSignal=false,gotMic=false
                 for step in 0..<240 {
@@ -223,11 +232,12 @@ import SwiftUI
                 }
                 guard let self,self.graphGeneration==before else{return}
                 let speaker=p.output.stats.renderedSignal>0
+                let processingResult=self.processingDescription
                 self.cancelTest()
                 if !speaker {self.error="扬声器没有渲染测试音。请检查本机音量和输出设备。"}
                 else if !gotMic {self.error="没有麦克风采样。请重新选择输入设备。"}
                 else if !micSignal {self.error="已送出测试音，但没有检测到说话电平。请在提示音后说话。"}
-                else {self.report="已检测到麦克风信号并渲染测试音。请确认耳机或扬声器实际听到了声音。"}
+                else {self.report="已检测到麦克风信号并渲染测试音。请确认实际听到了声音。\(processingResult)"}
             }
         }catch {ports=nil;hw.stop();self.error="未能同时打开两个声音设备。请等耳机切换完成或试用内建麦克风。"}
     }
@@ -253,7 +263,7 @@ import SwiftUI
             }
         } catch {hw.stop();self.error="无法启动所选扬声器。"}
     }
-    func begin(_ api:AirConnection,token:String,outgoing:String?=nil) {
+    func begin(_ api:AirConnection,token:String,outgoing:String?=nil,lineID:String?=nil) {
         guard connection==nil else{return}
         cancelTest();simulation=false
         connection=api;self.token=token
@@ -261,7 +271,7 @@ import SwiftUI
         let stamp=graphGeneration
         error="";report="";health=MediaHealth()
         activity=ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.latencyCritical],reason:"Air6 通话")
-        let wire:VoiceTransport=OpusLink.forTrial(api,outgoing:outgoing)
+        let wire:VoiceTransport=OpusLink.forTrial(api,outgoing:outgoing,lineID:lineID,token:token)
         pipe=MediaPipe(transport:wire,token:token){ [weak self] problem in
             Task{@MainActor in
                 guard let self,self.graphGeneration==stamp else{return}
@@ -308,20 +318,20 @@ import SwiftUI
         inputAtStart=mic ? chosenInput:nil;outputAtStart=chosenOutput
         do {
             hw.listening = !deafened;hw.gain=loudness
-            let graph=try hw.start(mic:mic,processing:selectedProcessing && routeFailureStreak==0,input:input,output:output)
+            let graph=try hw.start(mic:mic,processing:selectedProcessing && routeFailureStreak<2,input:input,output:output)
             routes=Routes.current()
             guard matchesRoute else{throw PhoneProblem.media}
             inputAtStart=mic ? chosenInput:nil;outputAtStart=chosenOutput
             if new {try pipe.start(graph,muted:muted)} else {try pipe.attach(graph)}
             awaitingStart=false;lastGraphStarted=uptime
-            ports=graph;micEnabled=hw.inputEnabled;processing=hw.voiceProcessing
+            ports=graph;micEnabled=hw.inputEnabled;processing=hw.voiceProcessing;automaticGain=hw.automaticGain
             live=true;suspended=false;recovering=false;error=""
         } catch {
             hw.stop();ports=nil
             // Starting the Bluetooth microphone can invalidate the speaker
             // format before start() returns. Retry only the previously accepted route.
             if recoveryAttempt<4 {
-                recovering=true;suspended=true;live=false;micEnabled=false;processing=false
+                recovering=true;suspended=true;live=false;micEnabled=false;processing=false;automaticGain=false
                 retryAt=uptime+(bluetooth ? 0.68:0.4)+0.16*Double(recoveryAttempt)
                 self.error="音频设备正在切换，等待原设备就绪。"
             } else {
@@ -346,7 +356,7 @@ import SwiftUI
         if let pipe {health=pipe.stop()}
         pipe=nil;ports=nil;hw.stop()
         if let activity {ProcessInfo.processInfo.endActivity(activity);self.activity=nil}
-        suspended=false;live=false;micEnabled=false;processing=false
+        suspended=false;live=false;micEnabled=false;processing=false;automaticGain=false
         inputAtStart=nil;outputAtStart=nil;levelIn=0;levelOut=0;simulation=false;error="";report=""
         if !preserveMute {muted=false;deafened=false}
         if notify,let api {return Task{await api.stopAudio(auth)}}

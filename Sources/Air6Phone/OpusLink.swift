@@ -48,8 +48,13 @@ final class OpusLink:VoiceTransport,@unchecked Sendable {
     private let ssh:Process
     private let log=Logger(subsystem:"local.koala.air6phone",category:"PCM")
     private var launching=true,ready=false,retired=false
+    private var awaitingCheck=false,blocked=false
+    private var checkTask:Task<Void,Never>?
+    private var verifiedCall:(@Sendable () async ->Bool)?
+    private var mediaQueue:DispatchQueue?
+    var validatingFallback:Bool {awaitingCheck}
     var opus:Bool {ready && !retired}
-    var uploadReady:Bool {retired || (ready && !inFlight) || (inFlight && pending != nil)}
+    var uploadReady:Bool {!blocked && !awaitingCheck && (retired || (ready && !inFlight) || (inFlight && pending != nil))}
     private var write:FileHandle?,source:DispatchSourceRead?,timer:DispatchSourceTimer?
     private var receive:(@Sendable (Data)->Void)?
     private var completed:(@Sendable (PhoneProblem)->Void)?
@@ -58,7 +63,15 @@ final class OpusLink:VoiceTransport,@unchecked Sendable {
     private var started=0.0,postBegan=0.0,lastReceived=0.0
     private var now:Double{ProcessInfo.processInfo.systemUptime}
     private var inFlight=false
-    init(_ api:AirConnection,codec:OpusCodec,process:Process){ordinary=api;self.codec=codec;ssh=process}
+    init(_ api:AirConnection,codec:OpusCodec,process:Process,
+         verify:(@Sendable () async ->Bool)?=nil){
+        ordinary=api;self.codec=codec;ssh=process;verifiedCall=verify
+    }
+    static func sameCall(_ status:CallState,number:String,lineID:String)->Bool {
+        guard status.complete,status.single,let row=status.active,row.direction=="MO",row.id==lineID,
+              !row.isHeld,Telephone.matches(row.number,number) else{return false}
+        return true
+    }
     static func eligible(_ marker:String,outgoing:String,now:Int)->String? {
         let fields=marker.split(separator:" ",omittingEmptySubsequences:false).map(String.init)
         guard fields.count==3,let end=Int(fields[0]),now<end,end<=now+900,
@@ -68,32 +81,32 @@ final class OpusLink:VoiceTransport,@unchecked Sendable {
               else{return nil}
         return fields[2]
     }
-    static func forTrial(_ api:AirConnection,outgoing:String?)->VoiceTransport {
+    static func forTrial(_ api:AirConnection,outgoing:String?,lineID:String?,token:String)->VoiceTransport {
         let home=FileManager.default.homeDirectoryForCurrentUser
-        let once=home.appendingPathComponent("Library/Application Support/Air6Phone/Trial/.opus-once")
-        let pin=home.appendingPathComponent("Library/Application Support/Air6Phone/Trial/known_hosts")
-        let key=home.appendingPathComponent(".ssh/air6phone_trial")
-        guard let outgoing,api.device==SessionVault.original,api.device.port==443,
+        let once=home.appendingPathComponent(OpusAccess.trialDirectory).appendingPathComponent(OpusAccess.markerName)
+        guard let outgoing,let lineID,api.device==SessionVault.original,api.device.port==443,
+              let access=OpusAccess.load(Bundle.main.url(forResource:"Device",withExtension:"plist")),
               let attrs=try? FileManager.default.attributesOfItem(atPath:once.path),
               attrs[.type] as? FileAttributeType == .typeRegular,
               attrs[.ownerAccountID] as? UInt32 == getuid(),attrs[.posixPermissions] as? Int == 0o600,
               let b=attrs[.size] as? Int,b<128,
               let text=try? String(contentsOf:once,encoding:.utf8),
               let h=eligible(text,outgoing:outgoing,now:Int(Date().timeIntervalSince1970)),
-              FileManager.default.isReadableFile(atPath:pin.path),FileManager.default.isReadableFile(atPath:key.path),
+              FileManager.default.isReadableFile(atPath:access.pin.path),FileManager.default.isReadableFile(atPath:access.key.path),
               let codec=OpusCodec(),Darwin.unlink(once.path)==0 else{return api}
         let path="/tmp/koala-a6-"+String(h.prefix(16))+"/air6opus"
         let cmd="test -f \(path) && test ! -L \(path) && test \"$(sha256sum \(path) | cut -d' ' -f1)\" = '\(h)' && test -e /var/run/air6_voice_active.flag && grep -q '^closed' /proc/asound/card0/pcm6c/sub0/status && grep -q '^closed' /proc/asound/card0/pcm2p/sub0/status && exec \(path) --live"
-        let options=["BatchMode=yes","PasswordAuthentication=no","PreferredAuthentications=publickey","IdentitiesOnly=yes","IdentityAgent=none","ControlPath=none","StrictHostKeyChecking=yes","UpdateHostKeys=no","ClearAllForwardings=yes","HostKeyAlgorithms=ssh-ed25519","ConnectionAttempts=1","UserKnownHostsFile="+pin.path,"GlobalKnownHostsFile=/dev/null","ConnectTimeout=2","ServerAliveInterval=2","ServerAliveCountMax=1","LogLevel=ERROR"]
-        let p=Process()
-        p.executableURL=URL(fileURLWithPath:"/usr/bin/ssh")
-        p.arguments=["-F","/dev/null","-T"]+options.flatMap{["-o",$0]}+["-i",key.path,"root@"+api.device.address,cmd]
-        return OpusLink(api,codec:codec,process:p)
+        let p=access.process(device:api.device,command:cmd)
+        return OpusLink(api,codec:codec,process:p,verify:{
+            guard let state=try? await api.status(token) else{return false}
+            return sameCall(state,number:outgoing,lineID:lineID)
+        })
     }
     func download(token:String,queue:DispatchQueue,block:@escaping @Sendable (Data)->Void,
                   done:@escaping @Sendable (PhoneProblem)->Void) throws -> StreamControl {
+        guard !blocked,!awaitingCheck else{throw PhoneProblem.ambiguous}
         guard launching else{return try ordinary.download(token:token,queue:queue,block:block,done:done)}
-        launching=false
+        launching=false;mediaQueue=queue
         let ip=Pipe(),op=Pipe()
         ssh.standardInput=ip;ssh.standardOutput=op;ssh.standardError=FileHandle.nullDevice
         do {try ssh.run()} catch {
@@ -120,6 +133,7 @@ final class OpusLink:VoiceTransport,@unchecked Sendable {
     }
     func upload(_ data:Data,token:String,queue:DispatchQueue,
                 done:@escaping @Sendable (PhoneProblem?)->Void) throws -> StreamControl {
+        guard !blocked,!awaitingCheck else{throw PhoneProblem.ambiguous}
         guard !retired else{return try ordinary.upload(data,token:token,queue:queue,done:done)}
         guard ready,!inFlight,let frame=codec.encode(data),send(frame) else{
             finish(fallback:true);throw PhoneProblem.media
@@ -133,18 +147,18 @@ final class OpusLink:VoiceTransport,@unchecked Sendable {
         return frame.withUnsafeBytes {Darwin.write(write.fileDescriptor,$0.baseAddress,$0.count)==$0.count}
     }
     private func watchdog(){
-        guard !retired else{return}
+        guard !retired,!awaitingCheck else{return}
         if !ready {if now-started>1.7 {finish(fallback:true)};return}
         if now-lastReceived>0.95 || (inFlight && now-postBegan>0.85) || !send([0]) {finish(fallback:true)}
     }
     private func readPipe(_ fd:Int32){
-        guard !retired else{return}
+        guard !retired,!awaitingCheck else{return}
         var temp=[UInt8](repeating:0,count:4096)
         let n=temp.withUnsafeMutableBytes{Darwin.read(fd,$0.baseAddress,$0.count)}
         if n<0 && (errno==EAGAIN || errno==EINTR){return}
         guard n>0 else{finish(fallback:true);return}
         buffer.append(contentsOf:temp.prefix(n))
-        while !buffer.isEmpty && !retired {
+        while !buffer.isEmpty && !retired && !awaitingCheck {
             switch buffer[0] {
             case 82 where !ready:
                 ready=true;lastReceived=now;buffer.removeFirst()
@@ -163,10 +177,32 @@ final class OpusLink:VoiceTransport,@unchecked Sendable {
     }
     private func finish(fallback:Bool) {
         guard !retired else{return}
-        retired=true
+        if fallback && awaitingCheck {return}
         timer?.cancel();timer=nil;source?.cancel();source=nil
         try? write?.close();write=nil
         if ssh.isRunning {ssh.terminate()}
+        if fallback,let verify=verifiedCall,let queue=mediaQueue {
+            // A clean remote hang-up closes ALSA before the next call-status poll.
+            // A fresh, authenticated status must authorize the same leg before PCM.
+            awaitingCheck=true
+            verifiedCall=nil
+            checkTask=Task { [weak self] in
+                try? await Task.sleep(for:.milliseconds(150))
+                guard !Task.isCancelled else{return}
+                let resume=await verify()
+                guard !Task.isCancelled else{return}
+                queue.async { [weak self] in
+                    guard let self,!self.retired,self.awaitingCheck else{return}
+                    self.awaitingCheck=false
+                    let callback=self.completed
+                    self.finish(fallback:resume)
+                    if !resume {callback?(.ambiguous)}
+                }
+            }
+            return
+        }
+        retired=true;blocked = !fallback;awaitingCheck=false
+        checkTask?.cancel();checkTask=nil;verifiedCall=nil;mediaQueue=nil
         let post=pending,end=completed
         receive=nil;pending=nil;completed=nil;buffer.removeAll()
         if fallback {

@@ -193,7 +193,7 @@ public final class MediaPipe:@unchecked Sendable {
             } catch {health.micError=true;fail(.media);return}
         }
         if download==nil,t>=nextDown { openDownload(t) }
-        else if download != nil && t-max(streamBegan,lastRx)>2.4 {
+        else if download != nil && !transport.validatingFallback && t-max(streamBegan,lastRx)>2.4 {
             // No audio received for over two seconds. A full local ring never takes this path.
             let lease=download
             ended(.timeout,identifier:downloadNumber)
@@ -248,7 +248,7 @@ public final class MediaPipe:@unchecked Sendable {
     private func ended(_ problem:PhoneProblem,identifier:Int) {
         guard running,terminal==nil,identifier==downloadNumber else{return}
         downloadNumber+=1;download=nil
-        if problem == .authentication || problem == .certificate || problem == .forbidden {fail(problem);return}
+        if problem == .ambiguous || problem == .authentication || problem == .certificate || problem == .forbidden {fail(problem);return}
         health.rxRestarts+=1;consecutiveDL+=1
         nextDown=now+[0.11,0.22,0.42,0.85,1.5][min(4,consecutiveDL-1)]
         rxError="下行重连中（\(health.rxRestarts)）。"+friendly(problem)
@@ -282,7 +282,7 @@ public final class MediaPipe:@unchecked Sendable {
         health.trimmed=priorDrops+decoder.skipped+(dst?.trimmed ?? 0)
         health.starved=priorUnder+(dst?.underruns ?? 0)
         health.upDiscarded=packets.discarded+priorCaptureDiscard+((src?.trimmed ?? 0)*16000/max(1,src?.rate ?? 1))
-        health.opus=transport.opus;health.txBatchMS=packets.targetMS
+        if !health.finished && terminal==nil {health.opus=transport.opus;health.txBatchMS=packets.targetMS}
         health.txQueueMS=packets.queueMS+(src?.queueMS ?? 0)
         health.rxQueueMS=dst?.queueMS ?? 0;health.rxTargetMS=dst?.targetMS ?? 0
         if !durations.isEmpty {health.p95MS=durations.sorted()[Int(Double(durations.count-1)*0.95)]}

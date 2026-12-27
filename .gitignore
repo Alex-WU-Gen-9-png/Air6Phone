@@ -1,4 +1,7 @@
 .build/
+__pycache__/
+*.pyc
+.opus-once
 .local/
 .swiftpm/
 Artifacts/

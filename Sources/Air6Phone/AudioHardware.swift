@@ -80,15 +80,23 @@ final class RouteWatch {
     }
 }
 
+/// Keep the selected hardware separate from the user's processing preference.
+/// Only the default pair can use VoiceProcessingIO's implicit aggregate route.
 struct DuplexPlan:Equatable {
     let bluetooth:Bool
     let processing:Bool
     let inputID:AudioDeviceID?,outputID:AudioDeviceID?
+    let usesDefaultPair:Bool
     init(mic:Route?,speaker:Route?,manual:Bool,requestProcessing:Bool) {
         bluetooth=mic?.bluetooth==true || speaker?.bluetooth==true
-        processing=requestProcessing && mic != nil && speaker != nil && !bluetooth && !manual
-        inputID=(manual || bluetooth) ? mic?.device:nil
-        outputID=(manual || bluetooth) ? speaker?.device:nil
+        processing=requestProcessing && mic != nil && speaker != nil
+        usesDefaultPair = !manual
+        // Pin both ends in the direct fallback. Never drop a manual selection.
+        inputID=mic?.device
+        outputID=speaker?.device
+    }
+    static func isDefaultPair(_ routes:Routes,mic:Route?,speaker:Route?)->Bool {
+        mic?.device==routes.defaultIn && speaker?.device==routes.defaultOut
     }
 }
 @MainActor final class AudioHardware {
@@ -113,7 +121,12 @@ struct DuplexPlan:Equatable {
     private var player:AVAudioPlayerNode?
     private var activePorts:AudioPorts?
     private var boundIn:AudioDeviceID?, boundOut:AudioDeviceID?
+    private var processedDefaults:(mic:AudioDeviceID,speaker:AudioDeviceID)?
     private(set) var voiceProcessing=false
+    var automaticGain:Bool {
+        guard voiceProcessing,let node=engine?.inputNode else{return false}
+        return !node.isVoiceProcessingBypassed && node.isVoiceProcessingAGCEnabled
+    }
     private(set) var inputEnabled=false
     var gain:Float=0.86 {didSet{applyGain()}}
     var listening=true {didSet{applyGain()}}
@@ -125,6 +138,14 @@ struct DuplexPlan:Equatable {
     var running:Bool {engine?.isRunning==true && (inputEngine?.isRunning ?? true)}
     func stillBound() -> Bool {
         guard let engine, running else{return false}
+        if voiceProcessing {
+            let node=engine.inputNode
+            guard node.isVoiceProcessingEnabled,!node.isVoiceProcessingBypassed else{return false}
+            if let pair=processedDefaults {
+                let current=Routes.current()
+                guard current.defaultIn==pair.mic,current.defaultOut==pair.speaker else{return false}
+            }
+        }
         if let id=boundOut,engine.outputNode.auAudioUnit.deviceID != id {return false}
         if let inputRate {
             let f=(inputEngine ?? engine).inputNode.outputFormat(forBus:0)
@@ -149,15 +170,31 @@ struct DuplexPlan:Equatable {
         let list=Routes.current()
         let pickedIn=list.input(input),pickedOut=list.output(output)
         guard (!mic || pickedIn != nil),monitorOnly || pickedOut != nil else {throw PhoneProblem.media}
-        let manual=(mic && !input.isEmpty) || (!monitorOnly && !output.isEmpty)
-        let plan=DuplexPlan(mic:mic ? pickedIn:nil,speaker:monitorOnly ? nil:pickedOut,manual:manual,requestProcessing:processing)
-        do {return try graph(mic:mic,monitorOnly:monitorOnly,processing:plan.processing,inputID:plan.inputID,outputID:plan.outputID)}
-        catch {
-            stop()
-            guard plan.processing else{throw error}
-            do {return try graph(mic:mic,monitorOnly:monitorOnly,processing:false,inputID:nil,outputID:nil)}
-            catch {stop();throw error}
+        let manual = !DuplexPlan.isDefaultPair(list,mic:pickedIn,speaker:pickedOut)
+        let plan=DuplexPlan(mic:mic ? pickedIn:nil,speaker:monitorOnly ? nil:pickedOut,
+                            manual:manual,requestProcessing:processing)
+        if plan.processing {
+            do {
+                if plan.usesDefaultPair,let i=plan.inputID,let o=plan.outputID {
+                    processedDefaults=(i,o)
+                }
+                return try graph(mic:mic,monitorOnly:monitorOnly,processing:true,
+                                 inputID:manual ? plan.inputID:nil,outputID:manual ? plan.outputID:nil)
+            } catch {
+                // A headset changing A2DP / HFP mode can invalidate both streams.
+                // Check the original identities before attempting a direct graph.
+                stop()
+                let current=Routes.current()
+                guard let src=current.input(input),let dst=current.output(output),
+                      src.id==pickedIn?.id,dst.id==pickedOut?.id else{throw PhoneProblem.media}
+                do {return try graph(mic:true,monitorOnly:false,processing:false,
+                                     inputID:src.device,outputID:dst.device)}
+                catch {stop();throw error}
+            }
         }
+        do {return try graph(mic:mic,monitorOnly:monitorOnly,processing:false,
+                             inputID:plan.inputID,outputID:plan.outputID)}
+        catch {stop();throw error}
     }
     private func graph(mic:Bool,monitorOnly:Bool,processing:Bool,inputID:AudioDeviceID?,outputID:AudioDeviceID?) throws -> AudioPorts {
         let playback=AVAudioEngine()
@@ -166,16 +203,28 @@ struct DuplexPlan:Equatable {
         // Open an independently selected microphone first. A Bluetooth device can
         // renegotiate its output format as soon as the microphone becomes active.
         if processing {
+            // One stopped duplex engine is required for Apple's echo reference.
             try playback.inputNode.setVoiceProcessingEnabled(true)
-            voiceProcessing=playback.inputNode.isVoiceProcessingEnabled
+            let input=playback.inputNode
+            voiceProcessing=input.isVoiceProcessingEnabled
+            guard voiceProcessing,playback.outputNode.isVoiceProcessingEnabled else{throw PhoneProblem.media}
+            input.isVoiceProcessingBypassed=false
+            input.isVoiceProcessingAGCEnabled=true
+            guard !input.isVoiceProcessingBypassed else{throw PhoneProblem.media}
+            if let i=inputID,let o=outputID {
+                // Only accept a non-default route if the unit can actually bind both.
+                try Self.route(input,to:i)
+                try Self.route(playback.outputNode,to:o)
+                guard input.auAudioUnit.deviceID==i,playback.outputNode.auAudioUnit.deviceID==o else{throw PhoneProblem.media}
+            }
         }
 
-        if inputID != nil && !monitorOnly {inputEngine=AVAudioEngine()}
+        if !processing && inputID != nil && !monitorOnly {inputEngine=AVAudioEngine()}
         let capture=inputEngine ?? playback
         var sourceFormat:AVAudioFormat?
         if mic {
             let node=capture.inputNode
-            if let id=inputID {try Self.route(node,to:id)}
+            if !processing,let id=inputID {try Self.route(node,to:id)}
             let fmt=node.outputFormat(forBus:0)
             guard fmt.sampleRate.isFinite,fmt.sampleRate>=8000,fmt.sampleRate<=384000,
                   fmt.channelCount>0,fmt.commonFormat == .pcmFormatFloat32 else {throw PhoneProblem.media}
@@ -193,7 +242,7 @@ struct DuplexPlan:Equatable {
             observe(inputEngine)
         }
         if !monitorOnly {
-            if let id=outputID {try Self.route(playback.outputNode,to:id)}
+            if !processing,let id=outputID {try Self.route(playback.outputNode,to:id)}
             let out=playback.outputNode.outputFormat(forBus:0)
             guard out.sampleRate>0,out.channelCount>0 else{throw PhoneProblem.media}
             outputRate=out.sampleRate;channelsOut=out.channelCount
@@ -230,6 +279,6 @@ struct DuplexPlan:Equatable {
         if let engine,engine.isRunning {engine.stop()}
         if voiceProcessing {try? engine?.inputNode.setVoiceProcessingEnabled(false)}
         activePorts=nil;engine=nil;inputEngine=nil;player=nil
-        boundIn=nil;boundOut=nil;voiceProcessing=false;inputEnabled=false
+        boundIn=nil;boundOut=nil;processedDefaults=nil;voiceProcessing=false;inputEnabled=false
     }
 }
